@@ -18,7 +18,7 @@
   <a href="https://github.com/devaccuracy/ledgerforge/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/devaccuracy/ledgerforge?sort=semver"></a>
   <a href="https://github.com/devaccuracy/ledgerforge/actions/workflows/go.yml"><img alt="Build and Test" src="https://github.com/devaccuracy/ledgerforge/actions/workflows/go.yml/badge.svg?branch=main"></a>
   <a href="LICENSE.md"><img alt="License: Apache 2.0" src="https://img.shields.io/github/license/devaccuracy/ledgerforge"></a>
-  <a href="go.mod"><img alt="Go 1.26.9 or later" src="https://img.shields.io/badge/Go-1.26.9%2B-00ADD8?logo=go&amp;logoColor=white"></a>
+  <a href="go.mod"><img alt="Go 1.26.12 or later" src="https://img.shields.io/badge/Go-1.26.12%2B-00ADD8?logo=go&amp;logoColor=white"></a>
   <a href="https://pkg.go.dev/github.com/devaccuracy/ledgerforge"><img alt="Go Reference" src="https://pkg.go.dev/badge/github.com/devaccuracy/ledgerforge.svg"></a>
 </p>
 
@@ -148,7 +148,7 @@ service.
 - **Container image:** `docker pull ghcr.io/devaccuracy/ledgerforge:1.0.0`. The
   image contains both binaries; the release lists its digest and SBOMs.
 - **From source:** `go install github.com/devaccuracy/ledgerforge/cmd/ledgerforge@v1.0.0`
-  (Go 1.26.9 or later).
+  (Go 1.26.12 or later).
 
 Run `ledgerforge version` to confirm what you installed, then follow the
 [deployment guide](docs/deployment.md) and run `ledgerforge migrate up` before

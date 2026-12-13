@@ -80,8 +80,18 @@ V3 additionally commits the overdraft cap, queue action, immutable execution con
 time and original historical rate evidence. The controls include execution
 flags, grouping/lineage decisions and inflight expiry/commit dates. Mutable
 customer metadata is excluded; reserved execution metadata is part of the
-immutable evidence. The worker creates only v3 seals. A sealed
-commitment cannot be changed through ordinary transaction updates.
+immutable evidence.
+
+Canonical v4 embeds the exact v3 payload under domain version 4 and commits
+explicitly to immutable Know-Your-Agent (KYA) authorization provenance decoded
+from `execution_controls.provenance`: `initiator_key_id`, `delegation_root_id`,
+`policy_admission_id`, `policy_version`, `approver_key_id`, `intent_hash`, and
+`task_id`. New seals use canonical v4 while v1, v2, and v3 records remain
+verifiable byte-for-byte. During snapshot verification, `audit verify` also
+cross-checks sealed v4 KYA provenance against `policy_admissions` to detect
+missing admissions, mismatched initiators or policy versions, altered intent
+hashes, or forged approver claims. A sealed commitment cannot be changed through
+ordinary transaction updates.
 
 Each sealed batch records a checkpoint with `sequence`, `count`, `head_hash`
 and `created_at`. Sequence is the order in which the audit worker observed rows,

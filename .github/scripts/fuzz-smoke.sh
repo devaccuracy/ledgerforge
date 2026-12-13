@@ -15,16 +15,27 @@
 
 set -euo pipefail
 found=0
-packages=$(go list ./...)
-# Discover targets through Go so build constraints and renamed packages are respected.
-while IFS= read -r package; do
+# Discover candidate packages through Go so build constraints and renamed
+# packages are respected, skipping compilation of packages without fuzz tests.
+while IFS=$'\t' read -r package dir files; do
+  [[ -n "$files" ]] || continue
+  has_fuzz=0
+  for file in $files; do
+    if grep -Eq '^func Fuzz[A-Za-z0-9_]+\(' "$dir/$file"; then
+      has_fuzz=1
+      break
+    fi
+  done
+  [[ "$has_fuzz" == 1 ]] || continue
+
   targets=$(go test -short -list '^Fuzz' "$package")
   while IFS= read -r target; do
     [[ "$target" =~ ^Fuzz[A-Za-z0-9_]+$ ]] || continue
     found=1
     go test -short -run '^$' -fuzz "^${target}$" -fuzztime=5s -parallel=2 "$package"
   done <<< "$targets"
-done <<< "$packages"
+done < <(go list -f '{{.ImportPath}}	{{.Dir}}	{{range .TestGoFiles}}{{.}} {{end}}{{range .XTestGoFiles}}{{.}} {{end}}' ./...)
+
 if [[ "$found" == 0 ]]; then
   echo 'No fuzz targets found; smoke job skipped.'
 fi

@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/devaccuracy/ledgerforge/internal/apierror"
 	redlock "github.com/devaccuracy/ledgerforge/internal/lock"
 	"github.com/devaccuracy/ledgerforge/internal/metrics"
 	"github.com/devaccuracy/ledgerforge/internal/policy"
@@ -191,6 +192,27 @@ func (l *LedgerForge) CommitInflightTransaction(ctx context.Context, transaction
 	return l.CommitInflightTransactionWithRef(ctx, transactionID, amount, "")
 }
 
+func (l *LedgerForge) checkNotFrozenForCommit(ctx context.Context) error {
+	if policy.IsInternal(ctx) {
+		return nil
+	}
+	p := policy.FromContext(ctx)
+	if p.Master || p.APIKeyID == "" {
+		return nil
+	}
+	kp, err := l.effectiveKeyPolicy(ctx)
+	if err != nil {
+		return err
+	}
+	if kp != nil && kp.Frozen {
+		return policy.Deny(apierror.ErrPolFrozen, "agent spending policy is frozen", map[string]any{
+			"frozen_by": kp.FrozenBy,
+			"reason":    kp.FrozenReason,
+		})
+	}
+	return nil
+}
+
 // CommitInflightTransactionWithRef commits an inflight transaction using a
 // caller-supplied reference for the committed child. A non-empty reference makes
 // asynq retries idempotent: a retry that re-commits the same amount collides on
@@ -199,6 +221,11 @@ func (l *LedgerForge) CommitInflightTransaction(ctx context.Context, transaction
 func (l *LedgerForge) CommitInflightTransactionWithRef(ctx context.Context, transactionID string, amount *big.Int, reference string) (*model.Transaction, error) {
 	ctx, span := tracer.Start(ctx, "CommitInflightTransaction")
 	defer span.End()
+
+	if err := l.checkNotFrozenForCommit(ctx); err != nil {
+		span.RecordError(err)
+		return nil, err
+	}
 
 	lockKey := fmt.Sprintf("inflight-commit:%s", transactionID)
 	locker := redlock.NewLocker(l.redis, lockKey, model.GenerateUUIDWithSuffix("loc"))
@@ -221,6 +248,10 @@ func (l *LedgerForge) CommitInflightTransactionWithRef(ctx context.Context, tran
 		return nil, err
 	}
 
+	if approval := policyApprovalFromContext(ctx); approval != nil {
+		l.stampTransactionProvenance(ctx, transaction, approval)
+	}
+
 	span.AddEvent("Inflight transaction committed", trace.WithAttributes(attribute.String("transaction.id", transaction.TransactionID)))
 	metrics.InflightCommitTotal.Add(ctx, 1)
 
@@ -239,6 +270,11 @@ func (l *LedgerForge) CommitInflightTransactionWithRef(ctx context.Context, tran
 func (l *LedgerForge) CommitInflightTransactionWithQueue(ctx context.Context, transactionID string, amount *big.Int) (*model.Transaction, error) {
 	ctx, span := tracer.Start(ctx, "CommitInflightTransactionWithQueue")
 	defer span.End()
+
+	if err := l.checkNotFrozenForCommit(ctx); err != nil {
+		span.RecordError(err)
+		return nil, err
+	}
 
 	lockKey := fmt.Sprintf("inflight-commit:%s", transactionID)
 	locker := redlock.NewLocker(l.redis, lockKey, model.GenerateUUIDWithSuffix("loc"))
@@ -493,6 +529,60 @@ func (l *LedgerForge) VoidInflightTransactionWithRef(ctx context.Context, transa
 	if err != nil {
 		span.RecordError(err)
 		return nil, err
+	}
+
+	// Never void a QUEUED parent directly once child leg(s) exist: redirect to
+	// any still-INFLIGHT child legs or report the already-finalized status so an
+	// expiry/void targeting the queued parent cannot steal another hold's
+	// inflight balance or release an approved policy budget.
+	if transaction.Status == StatusQueued {
+		children, childErr := l.datasource.GetTransactionsByParent(ctx, transaction.TransactionID, 100, 0)
+		if childErr != nil {
+			span.RecordError(childErr)
+			return nil, fmt.Errorf("failed to check queued parent children: %w", childErr)
+		}
+		if len(children) > 0 {
+			var inflightChildren []*model.Transaction
+			var hasVoid, hasApplied bool
+			for _, child := range children {
+				switch child.Status {
+				case StatusInflight:
+					inflightChildren = append(inflightChildren, child)
+				case StatusVoid:
+					hasVoid = true
+				case StatusApplied, StatusCommit:
+					hasApplied = true
+				}
+			}
+			if len(inflightChildren) > 0 {
+				var lastVoided *model.Transaction
+				for _, child := range inflightChildren {
+					childRef := reference
+					if childRef != "" && len(inflightChildren) > 1 {
+						childRef = fmt.Sprintf("%s_%s", reference, child.TransactionID)
+					}
+					voided, voidErr := l.VoidInflightTransactionWithRef(ctx, child.TransactionID, childRef)
+					if voidErr != nil {
+						return voided, voidErr
+					}
+					lastVoided = voided
+				}
+				return lastVoided, nil
+			}
+			if hasVoid {
+				err := fmt.Errorf("transaction has already been voided")
+				span.RecordError(err)
+				return nil, err
+			}
+			if hasApplied {
+				err := errors.New("cannot void: transaction already committed")
+				span.RecordError(err)
+				return transaction, err
+			}
+			err := fmt.Errorf("transaction is not in inflight status")
+			span.RecordError(err)
+			return nil, err
+		}
 	}
 
 	amountLeft, err := l.calculateRemainingAmount(ctx, transaction)
@@ -777,6 +867,12 @@ func (l *LedgerForge) RunInflightActionByParent(ctx context.Context, parentTrans
 // Sync commit already expands via GetInflightTransactionsByParentID; this
 // pre-check does the same so queued commit does not 404 on a valid parent.
 func (l *LedgerForge) preValidateInflightAction(ctx context.Context, transactionID, action string, amount *big.Int) (*model.Transaction, error) {
+	if action == InflightActionCommit {
+		if err := l.checkNotFrozenForCommit(ctx); err != nil {
+			return nil, err
+		}
+	}
+
 	transaction, err := l.fetchAndValidateInflightTransaction(ctx, transactionID)
 	if err == nil {
 		return l.validateInflightActionAmount(ctx, transaction, action, amount)
@@ -856,6 +952,9 @@ func (l *LedgerForge) anyInflightLegRemaining(ctx context.Context, legs []*model
 // when the commit/void target is itself an INFLIGHT row.
 func (l *LedgerForge) validateInflightActionAmount(ctx context.Context, transaction *model.Transaction, action string, amount *big.Int) (*model.Transaction, error) {
 	if action == InflightActionCommit {
+		if err := l.checkNotFrozenForCommit(ctx); err != nil {
+			return nil, err
+		}
 		if err := l.checkPolicyCommit(ctx, transaction.TransactionID); err != nil {
 			return nil, err
 		}

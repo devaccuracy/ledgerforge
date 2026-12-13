@@ -10,8 +10,8 @@ vulnerabilities through the [private security channel](SECURITY.md).
 
 ## Development setup
 
-Install Go **1.26.9 or newer**, Git, Docker and the Docker Compose plugin. The
-module requires Go 1.26 and selects toolchain 1.26.9; CI, images and the
+Install Go **1.26.12 or newer**, Git, Docker and the Docker Compose plugin. The
+module requires Go 1.26 and selects toolchain 1.26.12; CI, images and the
 integration runner pin that patched toolchain. Python 3 runs the release
 contract checks and examples.
 
@@ -65,7 +65,7 @@ python3 .github/scripts/test-readiness.py
 .github/scripts/fuzz-smoke.sh
 ```
 
-CI uses golangci-lint 2.12.2 built with Go 1.26.9. Run it over the full tree
+CI uses golangci-lint 2.12.2 built with Go 1.26.12. Run it over the full tree
 locally; keep cleanup errors and staticcheck findings explicit.
 
 `make vuln` installs a pinned govulncheck in a temporary directory, scans

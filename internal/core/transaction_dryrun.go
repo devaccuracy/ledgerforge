@@ -23,10 +23,54 @@ import (
 	"math/big"
 	"strings"
 
+	"github.com/devaccuracy/ledgerforge/internal/apierror"
 	"github.com/devaccuracy/ledgerforge/model"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
+
+const policyApprovalPreviewNote = "transaction exceeds policy approval_above threshold and will be held INFLIGHT pending independent approval"
+
+func buildPreviewPolicyLeg(t *model.Transaction, source, destination *previewBalance) model.PolicyLeg {
+	return model.PolicyLeg{
+		TransactionID:     t.TransactionID,
+		Reference:         t.Reference,
+		Source:            source.balance.BalanceID,
+		Destination:       destination.balance.BalanceID,
+		SourceLedger:      source.balance.LedgerID,
+		DestinationLedger: destination.balance.LedgerID,
+		Currency:          t.Currency,
+		Precision:         t.Precision,
+		Amount:            preciseString(t.PreciseAmount),
+	}
+}
+
+func applyPolicyProjection(preview *model.TransactionPreview, projection *model.PolicyProjection) {
+	if preview == nil || projection == nil {
+		return
+	}
+	preview.Policy = projection
+	switch projection.Outcome {
+	case "denied":
+		preview.WouldApply = false
+		if preview.Rejection == nil {
+			code := projection.Code
+			if code == "" {
+				code = string(apierror.ErrPolDenied)
+			}
+			preview.Rejection = &model.PreviewRejection{
+				Code:    code,
+				Reason:  projection.Reason,
+				Message: projection.Reason,
+			}
+		}
+	case "approval_required":
+		if preview.WouldApply {
+			preview.Status = StatusInflight
+			preview.AddNote(policyApprovalPreviewNote)
+		}
+	}
+}
 
 // PreviewTransaction projects the effect of a transaction on its source and
 // destination balances and returns the result without applying it.
@@ -110,6 +154,15 @@ func (l *LedgerForge) PreviewRefund(ctx context.Context, transactionID string) (
 	working := newPreviewBalanceSet(l)
 	total := big.NewInt(0)
 	var legErrors []error
+	var policyLegs []model.PolicyLeg
+
+	type resolvedRefundLeg struct {
+		original    *model.Transaction
+		refund      *model.Transaction
+		source      *previewBalance
+		destination *previewBalance
+	}
+	var resolvedRefunds []resolvedRefundLeg
 
 	preview := &model.TransactionPreview{DryRun: true, WouldApply: true}
 
@@ -144,31 +197,77 @@ func (l *LedgerForge) PreviewRefund(ctx context.Context, transactionID string) (
 			span.RecordError(err)
 			return nil, err
 		}
+		policyLegs = append(policyLegs, buildPreviewPolicyLeg(refund, source, destination))
+		resolvedRefunds = append(resolvedRefunds, resolvedRefundLeg{
+			original:    original,
+			refund:      refund,
+			source:      source,
+			destination: destination,
+		})
+	}
 
-		if err := sameBalanceErr(source, destination); err != nil {
+	var projection *model.PolicyProjection
+	if len(policyLegs) > 0 {
+		projection, err = l.SimulatePolicy(ctx, policyLegs)
+		if err != nil {
+			span.RecordError(err)
+			return nil, err
+		}
+		if projection != nil && projection.Outcome == "denied" {
+			for _, r := range resolvedRefunds {
+				total = new(big.Int).Add(total, r.refund.PreciseAmount)
+				preview.Currency = r.refund.Currency
+				preview.Precision = r.refund.Precision
+				preview.Reference = r.refund.Reference
+			}
+			preview.PreciseAmount = preciseString(total)
+			if preview.Precision > 0 {
+				preview.Amount = l.convertPreciseToFloat(total, preview.Precision)
+			}
+			preview.Balances = working.projections()
+			preview.Rejection = nil
+			applyPolicyProjection(preview, projection)
+			if len(refundable) == 1 {
+				preview.AddNote(fmt.Sprintf("projected refund of transaction %s", refundable[0].TransactionID))
+			} else {
+				preview.AddNote(fmt.Sprintf("projected refund of %d refundable transactions under %s", len(refundable), transactionID))
+			}
+			preview.Finalize()
+			return preview, nil
+		}
+		if projection != nil && projection.Outcome == "approval_required" {
+			for _, r := range resolvedRefunds {
+				r.refund.Inflight = true
+				r.refund.Status = StatusInflight
+			}
+		}
+	}
+
+	for _, r := range resolvedRefunds {
+		if err := sameBalanceErr(r.source, r.destination); err != nil {
 			preview.WouldApply = false
 			legErrors = append(legErrors, err)
 			continue
 		}
 
-		if applyErr := l.processBalances(ctx, refund, source.balance, destination.balance); applyErr != nil {
+		if applyErr := l.processBalances(ctx, r.refund, r.source.balance, r.destination.balance); applyErr != nil {
 			preview.WouldApply = false
 			legErrors = append(legErrors, applyErr)
 			continue
 		}
 
-		total = new(big.Int).Add(total, refund.PreciseAmount)
-		preview.Status = refund.Status
-		preview.Currency = refund.Currency
-		preview.Precision = refund.Precision
-		preview.Reference = refund.Reference
+		total = new(big.Int).Add(total, r.refund.PreciseAmount)
+		preview.Status = r.refund.Status
+		preview.Currency = r.refund.Currency
+		preview.Precision = r.refund.Precision
+		preview.Reference = r.refund.Reference
 
 		if len(refundable) > 1 {
 			preview.Legs = append(preview.Legs, model.LegProjection{
-				Identifier:    original.TransactionID,
+				Identifier:    r.original.TransactionID,
 				Role:          model.PreviewRoleSource,
-				PreciseAmount: preciseString(refund.PreciseAmount),
-				Amount:        refund.Amount,
+				PreciseAmount: preciseString(r.refund.PreciseAmount),
+				Amount:        r.refund.Amount,
 			})
 		}
 	}
@@ -185,6 +284,7 @@ func (l *LedgerForge) PreviewRefund(ctx context.Context, transactionID string) (
 		preview.Amount = l.convertPreciseToFloat(total, preview.Precision)
 	}
 	preview.Balances = working.projections()
+	applyPolicyProjection(preview, projection)
 
 	if len(refundable) == 1 {
 		preview.AddNote(fmt.Sprintf("projected refund of transaction %s", refundable[0].TransactionID))
@@ -269,6 +369,33 @@ func (l *LedgerForge) previewSingleTransaction(ctx context.Context, transaction 
 	// Snapshot before applying: processBalances mutates what it is given.
 	sourceBefore, destinationBefore := source.balance.Clone(), destination.balance.Clone()
 
+	policyLegs := []model.PolicyLeg{buildPreviewPolicyLeg(transaction, source, destination)}
+	projection, err := l.SimulatePolicy(ctx, policyLegs)
+	if err != nil {
+		span.RecordError(err)
+		return nil, err
+	}
+	if projection != nil && projection.Outcome == "denied" {
+		preview.Rejection = nil
+		applyPolicyProjection(preview, projection)
+		preview.PreciseAmount = preciseString(transaction.PreciseAmount)
+		preview.Amount = transaction.Amount
+		preview.Balances = []model.BalanceProjection{
+			balanceProjection(model.PreviewRoleSource, sourceBefore, sourceBefore, source.virtual),
+			balanceProjection(model.PreviewRoleDestination, destinationBefore, destinationBefore, destination.virtual),
+		}
+		span.AddEvent("Transaction projected", trace.WithAttributes(
+			attribute.Bool("preview.would_apply", preview.WouldApply),
+		))
+		preview.Finalize()
+		return preview, nil
+	}
+	if projection != nil && projection.Outcome == "approval_required" {
+		transaction.Inflight = true
+		transaction.Status = StatusInflight
+		preview.Status = StatusInflight
+	}
+
 	applyErr := l.processBalances(ctx, transaction, source.balance, destination.balance)
 	if applyErr != nil {
 		preview.WouldApply = false
@@ -279,6 +406,8 @@ func (l *LedgerForge) previewSingleTransaction(ctx context.Context, transaction 
 		// doesn't undo it.
 		preview.WouldApply = true
 	}
+
+	applyPolicyProjection(preview, projection)
 
 	// On rejection the balances hold whatever partial state the apply path left
 	// behind — or, for a caveat-triggered rejection like a duplicate
@@ -349,6 +478,15 @@ func (l *LedgerForge) previewSplitTransaction(ctx context.Context, transaction *
 	// into another's the way it could for legs that will really run at
 	// different, uncoordinated times.
 	shared := newPreviewBalanceSet(l)
+	policyLegs := make([]model.PolicyLeg, 0, len(legs))
+
+	type resolvedSplitLeg struct {
+		leg         *model.Transaction
+		set         *previewBalanceSet
+		source      *previewBalance
+		destination *previewBalance
+	}
+	resolvedLegs := make([]resolvedSplitLeg, 0, len(legs))
 
 	for _, leg := range legs {
 		normalizePreviewStatus(leg)
@@ -364,15 +502,53 @@ func (l *LedgerForge) previewSplitTransaction(ctx context.Context, transaction *
 			span.RecordError(err)
 			return nil, err
 		}
+		policyLegs = append(policyLegs, buildPreviewPolicyLeg(leg, source, destination))
+		resolvedLegs = append(resolvedLegs, resolvedSplitLeg{
+			leg:         leg,
+			set:         set,
+			source:      source,
+			destination: destination,
+		})
+	}
 
+	var projection *model.PolicyProjection
+	if len(policyLegs) > 0 {
+		projection, err = l.SimulatePolicy(ctx, policyLegs)
+		if err != nil {
+			span.RecordError(err)
+			return nil, err
+		}
+		if projection != nil && projection.Outcome == "denied" {
+			preview.Rejection = nil
+			applyPolicyProjection(preview, projection)
+			if cumulative {
+				preview.Balances = shared.projections()
+			} else {
+				for _, r := range resolvedLegs {
+					preview.Balances = append(preview.Balances, r.set.projections()...)
+				}
+			}
+			preview.Finalize()
+			return preview, nil
+		}
+		if projection != nil && projection.Outcome == "approval_required" {
+			for _, r := range resolvedLegs {
+				r.leg.Inflight = true
+				r.leg.Status = StatusInflight
+			}
+			preview.Status = StatusInflight
+		}
+	}
+
+	for _, r := range resolvedLegs {
 		failed := false
-		if err := sameBalanceErr(source, destination); err != nil {
+		if err := sameBalanceErr(r.source, r.destination); err != nil {
 			preview.WouldApply = false
 			if preview.Rejection == nil {
 				preview.Rejection = previewRejection(err)
 			}
 			failed = true
-		} else if applyErr := l.processBalances(ctx, leg, source.balance, destination.balance); applyErr != nil {
+		} else if applyErr := l.processBalances(ctx, r.leg, r.source.balance, r.destination.balance); applyErr != nil {
 			preview.WouldApply = false
 			if preview.Rejection == nil {
 				preview.Rejection = previewRejection(applyErr)
@@ -383,20 +559,20 @@ func (l *LedgerForge) previewSplitTransaction(ctx context.Context, transaction *
 		// A failed leg was never actually recorded, so its would-be amount
 		// doesn't belong next to the legs that really would apply.
 		if !failed {
-			role, identifier := model.PreviewRoleDestination, leg.Destination
+			role, identifier := model.PreviewRoleDestination, r.leg.Destination
 			if len(transaction.Sources) > 0 {
-				role, identifier = model.PreviewRoleSource, leg.Source
+				role, identifier = model.PreviewRoleSource, r.leg.Source
 			}
 			preview.Legs = append(preview.Legs, model.LegProjection{
 				Identifier:    identifier,
 				Role:          role,
-				PreciseAmount: preciseString(leg.PreciseAmount),
-				Amount:        leg.Amount,
+				PreciseAmount: preciseString(r.leg.PreciseAmount),
+				Amount:        r.leg.Amount,
 			})
 		}
 
 		if !cumulative {
-			preview.Balances = append(preview.Balances, set.projections()...)
+			preview.Balances = append(preview.Balances, r.set.projections()...)
 		} else if failed {
 			// Mirrors processTxns: a real skip_queue: true split stops at
 			// the first failing leg and never attempts the rest.
@@ -407,6 +583,8 @@ func (l *LedgerForge) previewSplitTransaction(ctx context.Context, transaction *
 	if cumulative {
 		preview.Balances = shared.projections()
 	}
+
+	applyPolicyProjection(preview, projection)
 
 	preview.Finalize()
 	return preview, nil

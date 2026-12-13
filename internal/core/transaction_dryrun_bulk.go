@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/devaccuracy/ledgerforge/internal/apierror"
+	"github.com/devaccuracy/ledgerforge/internal/policy"
 	"github.com/devaccuracy/ledgerforge/model"
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -73,13 +75,96 @@ func (l *LedgerForge) PreviewBulkTransactions(ctx context.Context, request *mode
 	// same way, in request order, regardless of skip_queue.
 	seenRefs := make(map[string]bool, len(request.Transactions))
 
+	p := policy.FromContext(ctx)
+	needsPolicySim := !p.Master && p.APIKeyID != "" && !policy.IsInternal(ctx) && l.policyStore() != nil
+
+	effectiveInflight := request.Inflight
+	var projection *model.PolicyProjection
+	if needsPolicySim {
+		var allLegs []model.PolicyLeg
+		for _, transaction := range request.Transactions {
+			if transaction == nil {
+				continue
+			}
+			item := transaction.Clone()
+			item.Inflight = request.Inflight
+			item.SkipQueue = request.SkipQueue
+			itemLegs, err := l.collectBulkPolicyLegs(ctx, item, working)
+			if err != nil {
+				span.RecordError(err)
+				return nil, err
+			}
+			allLegs = append(allLegs, itemLegs...)
+		}
+		if len(allLegs) > 0 {
+			var err error
+			projection, err = l.SimulatePolicy(ctx, allLegs)
+			if err != nil {
+				span.RecordError(err)
+				return nil, err
+			}
+		}
+	}
+
+	if projection != nil {
+		preview.Policy = projection
+		switch projection.Outcome {
+		case "denied":
+			preview.WouldApply = false
+			code := projection.Code
+			if code == "" {
+				code = string(apierror.ErrPolDenied)
+			}
+			preview.AddNote(fmt.Sprintf("policy denied batch (%s): %s", code, projection.Reason))
+			for _, transaction := range request.Transactions {
+				if transaction == nil {
+					continue
+				}
+				item := transaction.Clone()
+				item.Inflight = request.Inflight
+				item.SkipQueue = request.SkipQueue
+				normalizePreviewStatus(item)
+				item.PreciseAmount = model.ApplyPrecision(item)
+
+				itemPreview := newPreviewFor(item)
+				itemPreview.WouldApply = false
+				itemPreview.PreciseAmount = preciseString(item.PreciseAmount)
+				itemPreview.Amount = item.Amount
+				itemPreview.Policy = projection
+				itemPreview.Rejection = &model.PreviewRejection{
+					Code:    code,
+					Reason:  projection.Reason,
+					Message: projection.Reason,
+				}
+				if !request.SkipQueue {
+					itemPreview.Balances = unchangedItemBalances(ctx, item, working)
+				}
+				itemPreview.Finalize()
+				preview.Results = append(preview.Results, *itemPreview)
+			}
+			if request.SkipQueue {
+				preview.Balances = working.projections()
+			}
+			span.SetAttributes(
+				attribute.Bool("preview.would_apply", preview.WouldApply),
+				attribute.Bool("preview.cumulative", preview.Cumulative),
+				attribute.Int("preview.items", len(preview.Results)),
+			)
+			preview.Finalize()
+			return preview, nil
+		case "approval_required":
+			effectiveInflight = true
+			preview.AddNote("batch exceeds policy approval_above threshold and will be held INFLIGHT pending independent approval")
+		}
+	}
+
 	for _, transaction := range request.Transactions {
 		if transaction == nil {
 			continue
 		}
 
 		item := transaction.Clone()
-		item.Inflight = request.Inflight
+		item.Inflight = effectiveInflight
 		item.SkipQueue = request.SkipQueue
 
 		itemPreview, err := l.bulkItemDuplicateReference(ctx, item, seenRefs)
@@ -158,6 +243,55 @@ func (l *LedgerForge) bulkItemDuplicateReference(ctx context.Context, item *mode
 	return preview, nil
 }
 
+func (l *LedgerForge) collectBulkPolicyLegs(ctx context.Context, item *model.Transaction, working *previewBalanceSet) ([]model.PolicyLeg, error) {
+	cloned := item.Clone()
+	normalizePreviewStatus(cloned)
+	cloned.PreciseAmount = model.ApplyPrecision(cloned)
+
+	legs := []*model.Transaction{cloned}
+	if len(cloned.Sources) > 0 || len(cloned.Destinations) > 0 {
+		split, err := cloned.SplitTransactionPrecise(ctx)
+		if err != nil {
+			return nil, err
+		}
+		legs = split
+	}
+
+	policyLegs := make([]model.PolicyLeg, 0, len(legs))
+	for _, leg := range legs {
+		normalizePreviewStatus(leg)
+		leg.PreciseAmount = model.ApplyPrecision(leg)
+		source, destination, err := working.resolvePair(ctx, leg)
+		if err != nil {
+			return nil, err
+		}
+		policyLegs = append(policyLegs, buildPreviewPolicyLeg(leg, source, destination))
+	}
+	return policyLegs, nil
+}
+
+// unchangedItemBalances returns unchanged before->before balance projections
+// for an item's resolved legs from the shared working set (used when a batch
+// is denied by policy before processBalances runs).
+func unchangedItemBalances(ctx context.Context, item *model.Transaction, working *previewBalanceSet) []model.BalanceProjection {
+	legs := []*model.Transaction{item}
+	if len(item.Sources) > 0 || len(item.Destinations) > 0 {
+		if split, err := item.SplitTransactionPrecise(ctx); err == nil {
+			legs = split
+		}
+	}
+	var out []model.BalanceProjection
+	for _, leg := range legs {
+		if src, ok := working.byID[leg.Source]; ok {
+			out = append(out, balanceProjection(model.PreviewRoleSource, src.before, src.before, src.virtual))
+		}
+		if dst, ok := working.byID[leg.Destination]; ok {
+			out = append(out, balanceProjection(model.PreviewRoleDestination, dst.before, dst.before, dst.virtual))
+		}
+	}
+	return out
+}
+
 // previewBulkItem projects one item of a batch.
 //
 // In cumulative mode the item is applied to the shared working balances so the
@@ -165,7 +299,7 @@ func (l *LedgerForge) bulkItemDuplicateReference(ctx context.Context, item *mode
 // a concurrently dispatched item would actually see.
 func (l *LedgerForge) previewBulkItem(ctx context.Context, item *model.Transaction, working *previewBalanceSet, cumulative bool) (*model.TransactionPreview, error) {
 	if !cumulative {
-		return l.PreviewTransaction(ctx, item)
+		return l.PreviewTransaction(policy.Internal(ctx), item)
 	}
 
 	normalizePreviewStatus(item)

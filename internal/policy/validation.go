@@ -47,12 +47,21 @@ func Validate(p model.KeyPolicy) error {
 			return fmt.Errorf("duplicate policy currency rule")
 		}
 		seen[k] = true
-		for _, s := range []string{r.MaxTransaction, r.DailyLimit, r.ApprovalAbove} {
+		for _, s := range []string{r.MaxTransaction, r.DailyLimit, r.HourlyLimit, r.LifetimeLimit, r.ApprovalAbove} {
 			if s != "" {
 				if _, err := Integer(s); err != nil {
 					return err
 				}
 			}
+		}
+		if r.MaxTxnsPerHour != nil && *r.MaxTxnsPerHour < 0 {
+			return fmt.Errorf("policy max_txns_per_hour must be nonnegative")
+		}
+		if r.MaxTxnsPerDay != nil && *r.MaxTxnsPerDay < 0 {
+			return fmt.Errorf("policy max_txns_per_day must be nonnegative")
+		}
+		if r.ApprovalTTLSeconds != nil && *r.ApprovalTTLSeconds <= 0 {
+			return fmt.Errorf("policy approval_ttl_seconds must be positive")
 		}
 	}
 	return nil
@@ -72,4 +81,10 @@ func Allowed(list []string, id string) bool {
 		}
 	}
 	return false
+}
+
+// AllowedDirectional requires id to satisfy both the legacy allowlist (when
+// non-empty) and the directional allowlist (when non-empty).
+func AllowedDirectional(legacy, directional []string, id string) bool {
+	return Allowed(legacy, id) && Allowed(directional, id)
 }

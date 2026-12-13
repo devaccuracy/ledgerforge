@@ -336,10 +336,10 @@ func TestAuditSeededMainCustomerMetadataUpgrade(t *testing.T) {
 					continue
 				}
 				foundSeal = true
-				require.Equal(t, 3, link.CanonicalVersion)
+				require.Equal(t, model.CurrentChainVersion, link.CanonicalVersion)
 				require.Equal(t, canonicalEvidence, link.Row.ExecutionControls, "legacy normalization must never change canonical bytes")
 				link.Row.ExecutionControls = canonicalEvidence
-				expectedHash, err := model.ComputeChainHashVersion(3, link.ChainPrevHash, link.Row)
+				expectedHash, err := model.ComputeChainHashVersion(model.CurrentChainVersion, link.ChainPrevHash, link.Row)
 				require.NoError(t, err)
 				require.Equal(t, expectedHash, link.ChainHash)
 			}

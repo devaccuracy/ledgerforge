@@ -92,6 +92,7 @@ type Transaction struct {
 	ScheduledFor       time.Time              `json:"scheduled_for,omitempty"`
 	InflightExpiryDate time.Time              `json:"inflight_expiry_date,omitempty"`
 	InflightCommitDate time.Time              `json:"inflight_commit_date,omitempty"`
+	Provenance         *TransactionProvenance `json:"provenance,omitempty"`
 	MetaData           map[string]interface{} `json:"meta_data,omitempty"`
 }
 

@@ -447,3 +447,81 @@ func TestUploadWhitelistHostsParsing(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeMCPPath(t *testing.T) {
+	validCases := []struct {
+		raw  string
+		want string
+	}{
+		{"", "/mcp"},
+		{"   ", "/mcp"},
+		{"mcp", "/mcp"},
+		{"/mcp", "/mcp"},
+		{"/mcp/", "/mcp"},
+		{"/mcp///", "/mcp"},
+		{"  custom/mcp/  ", "/custom/mcp"},
+	}
+	for _, tc := range validCases {
+		got, err := NormalizeMCPPath(tc.raw)
+		if err != nil {
+			t.Errorf("NormalizeMCPPath(%q) unexpected error: %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Errorf("NormalizeMCPPath(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	invalidCases := []string{
+		"/",
+		"///",
+		"/health",
+		"/HEALTH",
+		"/health/",
+		"health",
+		"/metrics",
+		"/Metrics/",
+		"/mcp?foo=1",
+		"/mcp#frag",
+		"/my mcp",
+		"/mcp\tpath",
+	}
+	for _, raw := range invalidCases {
+		if got, err := NormalizeMCPPath(raw); err == nil {
+			t.Errorf("NormalizeMCPPath(%q) = %q, expected error", raw, got)
+		}
+	}
+}
+
+func TestValidateAndAddDefaults_MCPPath(t *testing.T) {
+	base := func() Configuration {
+		return Configuration{
+			ProjectName: "Test Project",
+			DataSource:  DataSourceConfig{Dns: "some-dns"},
+			Redis:       RedisConfig{Dns: "localhost:6379"},
+		}
+	}
+
+	cnf := base()
+	cnf.MCP = MCPConfig{Enabled: true, Path: "  v1/mcp/ "}
+	if err := cnf.validateAndAddDefaults(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cnf.MCP.Path != "/v1/mcp" {
+		t.Fatalf("MCP.Path = %q, want /v1/mcp", cnf.MCP.Path)
+	}
+
+	cnfInvalid := base()
+	cnfInvalid.MCP = MCPConfig{Enabled: true, Path: "/health"}
+	if err := cnfInvalid.validateAndAddDefaults(); err == nil {
+		t.Fatalf("expected error for reserved MCP path when MCP is enabled")
+	}
+
+	cnfDisabled := base()
+	cnfDisabled.MCP = MCPConfig{Enabled: false, Path: "/health"}
+	if err := cnfDisabled.validateAndAddDefaults(); err != nil {
+		t.Fatalf("unexpected error when MCP is disabled: %v", err)
+	}
+	if cnfDisabled.MCP.Path != "/mcp" {
+		t.Fatalf("disabled MCP.Path fallback = %q, want /mcp", cnfDisabled.MCP.Path)
+	}
+}

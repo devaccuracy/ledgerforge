@@ -38,29 +38,69 @@ X-LedgerForge-Key: <administrator or policy manager key>
       "currency": "USD",
       "precision": 100,
       "max_transaction": "5000",
+      "hourly_limit": "5000",
       "daily_limit": "10000",
-      "approval_above": "2000"
+      "lifetime_limit": "100000",
+      "max_txns_per_hour": 10,
+      "max_txns_per_day": 50,
+      "approval_above": "2000",
+      "approval_ttl_seconds": 3600
     }
   ],
-  "ledger_ids": ["<permitted ledger_id>"],
-  "balance_ids": ["<source balance_id>", "<destination balance_id>"]
+  "source_ledger_ids": ["<permitted source ledger_id>"],
+  "destination_ledger_ids": ["<permitted destination ledger_id>"],
+  "source_balance_ids": ["<source balance_id>"],
+  "destination_balance_ids": ["<destination balance_id>"]
 }
 ```
 
 Policy amounts are **canonical nonnegative integer strings**, already in the
 rule's units; `"5000"` at precision `100` means `50.00`. Currency/precision pairs
-are explicit allow rules: a missing pair denies admission. Nonempty ledger and
-balance lists must admit **both** endpoints of every resolved leg. An empty list
-adds no restriction at that policy level. The policy's limits apply to aggregate
-amounts per currency/precision for split and bulk admissions; splitting a request
-does not multiply its permitted transaction amount.
+are explicit allow rules: a missing pair denies admission. Legacy `ledger_ids`
+and `balance_ids` must admit **both** endpoints of every resolved leg;
+directional lists (`source_balance_ids`, `destination_balance_ids`,
+`source_ledger_ids`, `destination_ledger_ids`) restrict each side independently
+so an agent can pay vendor balances without being permitted to debit them.
+An empty list adds no restriction at that policy level. The policy's limits
+apply to aggregate amounts and total leg counts per currency/precision for split
+and bulk admissions; splitting a request does not multiply its permitted
+transaction amount or velocity quota.
 
-`max_transaction` denies an admission above the cap. `daily_limit` constrains
-settled spend plus admitted queued, scheduled and held reservations.
-`approval_above` requires approval only when the aggregate amount is strictly
-greater than the threshold. A missing numeric limit leaves that dimension
-uncapped; `"0"` is a real zero limit. Policy versions are persisted with admissions.
-Keys without a policy or inherited restrictions retain the legacy behavior.
+`max_transaction` denies an admission above the cap. `hourly_limit`,
+`daily_limit`, and `lifetime_limit` constrain settled spend plus admitted
+queued, scheduled and held reservations. `max_txns_per_hour` and
+`max_txns_per_day` bound leg count per window. `approval_above` requires
+approval only when the aggregate amount is strictly greater than the threshold,
+and `approval_ttl_seconds` bounds how long a pending hold remains eligible for
+approval before expiry. A missing numeric limit leaves that dimension uncapped;
+`"0"` is a real zero limit. Policy violations return canonical `POL_*` error
+codes in `error_detail.code` with structured minor-unit `details`. Dry-run
+previews (`dry_run: true` and MCP `ledgerforge_preview_*`) simulate the calling
+key's effective policy without mutating balances or reserving capacity.
+
+### Subtree kill switch, agent intent and webhooks
+
+Administrators and authorized policy managers can immediately halt a key and all
+of its delegated descendants without revoking credentials:
+
+| Operation | Endpoint |
+| --- | --- |
+| Freeze a key and its delegation subtree | `POST /policies/:api_key_id/freeze` (`{"reason": "..."}`) |
+| Unfreeze a key (requires authority over who froze it) | `POST /policies/:api_key_id/unfreeze` |
+| Inspect the calling key's effective policy and capacity | `GET /policies/effective` |
+| List pending admissions | `GET /approvals` |
+| Approve and settle held legs (optional `{"reason": "..."}`) | `POST /approvals/:admission_id/approve` |
+| Reject and release held legs (optional `{"reason": "..."}`) | `POST /approvals/:admission_id/reject` |
+
+Frozen keys are blocked from creating transfers, bulk batches, refunds, and
+committing existing inflight holds (`POL_FROZEN`), and cannot unfreeze freezes
+placed by `master` or an ancestor. Callers may attach structured intent via
+`X-LedgerForge-Intent-Rationale`, `X-LedgerForge-Task-Id`, and
+`X-LedgerForge-Trace-Id` headers (or MCP `rationale`/`task_id`/`trace_id`
+fields); the server computes an authoritative SHA-256 `intent_hash` and seals
+provenance into canonical v4 hash-chain commitments. Signed webhooks are emitted
+for `policy.approval_required`, `policy.approved`, `policy.rejected`,
+`policy.denied`, `policy.frozen`, and `policy.unfrozen`.
 
 Do not grant an agent `policies:write`, administrator authority or unrelated
 approval authority. Policy-management scopes are explicit administrative powers;

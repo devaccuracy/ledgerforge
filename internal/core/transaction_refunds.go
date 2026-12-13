@@ -225,8 +225,11 @@ func prepareRefundTransaction(originalTxn *model.Transaction, opts RefundOptions
 	newTransaction.ScheduledFor = time.Time{}
 	newTransaction.InflightExpiryDate = time.Time{}
 	newTransaction.InflightCommitDate = time.Time{}
+	newTransaction.Provenance = nil
 	newTransaction.MetaData = cloneTransactionForAsync(&newTransaction).MetaData
 	delete(newTransaction.MetaData, "inflight")
+	delete(newTransaction.MetaData, "policy_admission_id")
+	delete(newTransaction.MetaData, "policy_approval")
 
 	return &newTransaction
 }

@@ -58,6 +58,10 @@ type TransactionPreview struct {
 	// Notes carry advisory information that is not a rejection — an ignored
 	// field, or a condition worth surfacing before the caller posts for real.
 	Notes []string `json:"notes,omitempty"`
+
+	// Policy carries the advisory read-only spending-policy evaluation for the
+	// authenticated API key when a spending policy applies.
+	Policy *PolicyProjection `json:"policy,omitempty"`
 }
 
 // PreviewRejection describes why a projected transaction would not apply.
@@ -135,6 +139,10 @@ type BulkTransactionPreview struct {
 	Balances []BalanceProjection `json:"balances,omitempty"`
 
 	Notes []string `json:"notes,omitempty"`
+
+	// Policy carries the aggregate advisory read-only spending-policy evaluation
+	// across the batch when a spending policy applies.
+	Policy *PolicyProjection `json:"policy,omitempty"`
 }
 
 // AddNote appends an advisory note to the batch projection.

@@ -31,6 +31,9 @@ import (
 // zeros. ledgerforge.chain_state.head_hash begins here.
 const ChainGenesisHash = "0000000000000000000000000000000000000000000000000000000000000000"
 
+// CurrentChainVersion is the canonical chain version written by new seals.
+const CurrentChainVersion = 4
+
 // ChainRow carries the canonical, immutable fields of a transaction that the
 // hash chain seals. The chainer and the verifier both build it from the same DB
 // columns so a recomputed hash is reproducible. Numeric values are read as
@@ -132,7 +135,41 @@ func CanonicalChainV3(prevHash string, r ChainRow) []byte {
 	return b.Bytes()
 }
 
-// ComputeChainHashVersion verifies explicitly supplied v1/v2 records and v3 seals.
+// CanonicalChainV4 retains the exact v3 payload and commits explicitly to
+// Know-Your-Agent (KYA) authorization provenance decoded from immutable
+// execution_controls under domain version 4. V1, v2, and v3 remain byte-for-byte
+// stable for historical verification.
+func CanonicalChainV4(prevHash string, r ChainRow) []byte {
+	var p TransactionProvenance
+	if r.ExecutionControls != "" {
+		if controls, err := DecodeExecutionControls([]byte(r.ExecutionControls)); err == nil && controls.Provenance != nil {
+			p = *controls.Provenance
+		}
+	}
+	policyVersion := ""
+	if p.PolicyVersion != 0 {
+		policyVersion = strconv.FormatInt(p.PolicyVersion, 10)
+	}
+	var b bytes.Buffer
+	for _, field := range []string{
+		"ledgerforge.transaction-chain",
+		"4",
+		string(CanonicalChainV3(prevHash, r)),
+		p.InitiatorKeyID,
+		p.DelegationRootID,
+		p.PolicyAdmissionID,
+		policyVersion,
+		p.ApproverKeyID,
+		p.IntentHash,
+		p.TaskID,
+	} {
+		_ = binary.Write(&b, binary.BigEndian, uint64(len(field)))
+		b.WriteString(field)
+	}
+	return b.Bytes()
+}
+
+// ComputeChainHashVersion verifies explicitly supplied v1/v2/v3 records and v4 seals.
 func ComputeChainHashVersion(version int, prevHash string, r ChainRow) (string, error) {
 	switch version {
 	case 1:
@@ -142,6 +179,9 @@ func ComputeChainHashVersion(version int, prevHash string, r ChainRow) (string, 
 		return hex.EncodeToString(sum[:]), nil
 	case 3:
 		sum := sha256.Sum256(CanonicalChainV3(prevHash, r))
+		return hex.EncodeToString(sum[:]), nil
+	case 4:
+		sum := sha256.Sum256(CanonicalChainV4(prevHash, r))
 		return hex.EncodeToString(sum[:]), nil
 	default:
 		return "", fmt.Errorf("unsupported chain canonical version %s", strconv.Itoa(version))

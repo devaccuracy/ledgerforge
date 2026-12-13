@@ -156,6 +156,11 @@ func (p *ChainProcessor) recordMetrics(ctx context.Context, cutoff time.Time) {
 // ChainVerifyResult is the outcome of replaying the chain from genesis.
 type ChainVerifyResult = model.ChainVerifyResult
 
+// GetChainState returns the global hash-chain head state.
+func (l *LedgerForge) GetChainState(ctx context.Context) (*model.ChainState, error) {
+	return l.datasource.GetChainState(ctx)
+}
+
 // VerifyChain replays the whole chain from genesis, checking that each row's
 // chain_seq is contiguous, its chain_prev_hash matches the running head, and its
 // recomputed hash matches the stored chain_hash. It reports the first broken

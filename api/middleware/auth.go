@@ -199,8 +199,26 @@ func injectAPIKeyToMetadata(c *gin.Context, apiKeyID string) error {
 	return nil
 }
 
+// isMCPPath reports whether path matches the configured remote MCP endpoint
+// when remote MCP is enabled.
+func isMCPPath(conf *config.Configuration, path string) bool {
+	if conf == nil || !conf.MCP.Enabled {
+		return false
+	}
+	mcpPath, err := config.NormalizeMCPPath(conf.MCP.Path)
+	if err != nil {
+		return false
+	}
+	normalizedReq := strings.TrimRight(path, "/")
+	if normalizedReq == "" {
+		normalizedReq = "/"
+	}
+	return normalizedReq == mcpPath
+}
+
 // Authenticate returns a middleware function that handles authentication and authorization for all routes.
-// It checks for the X-LedgerForge-Key header and validates it against either the master key or API keys.
+// It checks for the X-LedgerForge-Key header (and Authorization: Bearer on the MCP endpoint) and validates it
+// against either the master key or API keys.
 // For API keys, it verifies the key's validity and checks permissions based on the resource and HTTP method.
 // For POST requests with API keys, it injects the API key ID into the metadata of the request body.
 //
@@ -233,13 +251,25 @@ func (m *AuthMiddleware) Authenticate() gin.HandlerFunc {
 
 		// Check if secure mode is enabled
 		conf, err := config.Fetch()
+		isMCP := err == nil && c.Request != nil && c.Request.URL != nil && isMCPPath(conf, c.Request.URL.Path)
 		if err == nil && conf != nil && !conf.Server.Secure {
-			// Skip authentication when secure mode is disabled
-			c.Next()
-			return
+			if !isMCP {
+				// Skip authentication when secure mode is disabled
+				c.Next()
+				return
+			}
+			// On the MCP endpoint in insecure mode, honour credentials if supplied;
+			// otherwise attach a master principal consistent with non-secure API routes.
+			key := extractKeyForRequest(c, true)
+			if key == "" {
+				c.Set("isMasterKey", true)
+				c.Request = c.Request.WithContext(policy.WithPrincipal(c.Request.Context(), policy.Principal{Master: true}))
+				c.Next()
+				return
+			}
 		}
 
-		key := extractKey(c)
+		key := extractKeyForRequest(c, isMCP)
 		if key == "" {
 			abortWithCode(c, apierror.ErrAuthMissingAPIKey, "Authentication required. Use X-LedgerForge-Key header")
 			return
@@ -256,6 +286,10 @@ func (m *AuthMiddleware) Authenticate() gin.HandlerFunc {
 		}
 
 		// If not master key, try API key authentication
+		if m.service == nil {
+			abortWithCode(c, apierror.ErrAuthInvalidAPIKey, "Invalid API key")
+			return
+		}
 		apiKey, err := m.service.GetAPIKeyByKey(c.Request.Context(), key)
 		if errors.Is(err, database.ErrLegacyAPIKeyVerificationBusy) {
 			abortWithCode(c, apierror.ErrGenRateLimited, "legacy API key verification is busy; retry later")
@@ -274,6 +308,21 @@ func (m *AuthMiddleware) Authenticate() gin.HandlerFunc {
 		// Determine required resource from path
 		if c.Request == nil || c.Request.URL == nil {
 			abortWithCode(c, apierror.ErrGenInternal, "Invalid request")
+			return
+		}
+
+		// MCP requests carry JSON-RPC tool calls whose granular resource:action
+		// scopes are enforced per tool inside internal/mcpserver. Do not reject
+		// for a top-level "mcp" scope and do not mutate JSON-RPC POST bodies.
+		if isMCP {
+			c.Set("apiKey", apiKey)
+			c.Request = c.Request.WithContext(policy.WithPrincipal(c.Request.Context(), policy.Principal{APIKeyID: apiKey.APIKeyID, Scopes: apiKey.Scopes}))
+
+			requestContext, apiKeyID := c.Request.Context(), apiKey.APIKeyID
+			go func() {
+				_ = m.service.UpdateLastUsed(requestContext, apiKeyID)
+			}()
+			c.Next()
 			return
 		}
 
@@ -324,5 +373,21 @@ func (m *AuthMiddleware) Authenticate() gin.HandlerFunc {
 // Returns:
 // - string: The authentication key, or empty string if not found.
 func extractKey(c *gin.Context) string {
-	return c.GetHeader(KeyHeader)
+	return extractKeyForRequest(c, false)
+}
+
+func extractKeyForRequest(c *gin.Context, allowBearer bool) string {
+	if key := strings.TrimSpace(c.GetHeader(KeyHeader)); key != "" {
+		return key
+	}
+	if allowBearer {
+		authHeader := strings.TrimSpace(c.GetHeader("Authorization"))
+		const prefix = "Bearer "
+		if len(authHeader) > len(prefix) && strings.EqualFold(authHeader[:len(prefix)], prefix) {
+			if token := strings.TrimSpace(authHeader[len(prefix):]); token != "" {
+				return token
+			}
+		}
+	}
+	return ""
 }

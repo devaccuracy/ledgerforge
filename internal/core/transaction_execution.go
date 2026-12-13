@@ -531,6 +531,11 @@ func (l *LedgerForge) RecordTransaction(ctx context.Context, transaction *model.
 		}
 		return nil, err
 	}
+	if result.transaction != nil && result.transaction.Inflight && !result.transaction.InflightExpiryDate.IsZero() && l.queue != nil && l.queue.Client != nil {
+		if err := l.queue.QueueInflightExpiry(ctx, result.transaction); err != nil {
+			logrus.WithError(err).WithField("transaction_id", result.transaction.TransactionID).Error("failed to queue inflight expiry")
+		}
+	}
 	return result.transaction, nil
 }
 

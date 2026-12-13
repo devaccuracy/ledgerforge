@@ -44,7 +44,7 @@ func auditVerifyCommands(b *ledgerforgeInstance) *cobra.Command {
 	var jsonOutput bool
 	var anchorPath string
 	cmd := &cobra.Command{
-		Use: "verify", Short: "Verify chain links, financial commitments, checkpoints and coverage",
+		Use: "verify", Short: "Verify chain links, financial commitments, KYA provenance (v1-v4), checkpoints and coverage",
 		Args: cobra.NoArgs, SilenceUsage: true, SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var result model.ChainVerifyResult
@@ -79,7 +79,11 @@ func auditVerifyCommands(b *ledgerforgeInstance) *cobra.Command {
 					return err
 				}
 			} else {
-				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Chain: %d sealed, head %s, %d pending, %d tampering findings\n", result.LastSeq, result.HeadHash, result.Pending, len(result.Tampering)); err != nil {
+				status := "ok"
+				if !result.Verified {
+					status = "BROKEN"
+				}
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Chain (canonical v1-v%d, KYA provenance checked, status=%s): %d sealed, head %s, %d pending, %d tampering findings\n", model.CurrentChainVersion, status, result.LastSeq, result.HeadHash, result.Pending, len(result.Tampering)); err != nil {
 					return err
 				}
 				for _, issue := range result.Tampering {

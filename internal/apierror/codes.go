@@ -132,6 +132,22 @@ const (
 
 	// ADMIN — administrative operations
 	ErrAdminBackupFailed ErrorCode = "ADMIN_BACKUP_FAILED"
+
+	// POL — agent spending policies & approval workflows
+	ErrPolDenied                ErrorCode = "POL_DENIED"
+	ErrPolMaxTxnExceeded        ErrorCode = "POL_MAX_TXN_EXCEEDED"
+	ErrPolDailyLimitExceeded    ErrorCode = "POL_DAILY_LIMIT_EXCEEDED"
+	ErrPolHourlyLimitExceeded   ErrorCode = "POL_HOURLY_LIMIT_EXCEEDED"
+	ErrPolLifetimeLimitExceeded ErrorCode = "POL_LIFETIME_LIMIT_EXCEEDED"
+	ErrPolVelocityExceeded      ErrorCode = "POL_VELOCITY_EXCEEDED"
+	ErrPolCurrencyNotAllowed    ErrorCode = "POL_CURRENCY_NOT_ALLOWED"
+	ErrPolBalanceNotAllowed     ErrorCode = "POL_BALANCE_NOT_ALLOWED"
+	ErrPolApprovalRequired      ErrorCode = "POL_APPROVAL_REQUIRED"
+	ErrPolSelfApprovalDenied    ErrorCode = "POL_SELF_APPROVAL_DENIED"
+	ErrPolIdentityConflict      ErrorCode = "POL_IDENTITY_CONFLICT"
+	ErrPolFrozen                ErrorCode = "POL_FROZEN"
+	ErrPolValidation            ErrorCode = "POL_VALIDATION_ERROR"
+	ErrPolNotFound              ErrorCode = "POL_NOT_FOUND"
 )
 
 // statusByCode is the single source of truth for the default HTTP status of
@@ -229,6 +245,21 @@ var statusByCode = map[ErrorCode]int{
 	ErrSrchReindexNotStarted: http.StatusNotFound,
 
 	ErrAdminBackupFailed: http.StatusInternalServerError,
+
+	ErrPolDenied:                http.StatusForbidden,
+	ErrPolMaxTxnExceeded:        http.StatusForbidden,
+	ErrPolDailyLimitExceeded:    http.StatusForbidden,
+	ErrPolHourlyLimitExceeded:   http.StatusForbidden,
+	ErrPolLifetimeLimitExceeded: http.StatusForbidden,
+	ErrPolVelocityExceeded:      http.StatusForbidden,
+	ErrPolCurrencyNotAllowed:    http.StatusForbidden,
+	ErrPolBalanceNotAllowed:     http.StatusForbidden,
+	ErrPolApprovalRequired:      http.StatusForbidden,
+	ErrPolSelfApprovalDenied:    http.StatusForbidden,
+	ErrPolIdentityConflict:      http.StatusForbidden,
+	ErrPolFrozen:                http.StatusForbidden,
+	ErrPolValidation:            http.StatusBadRequest,
+	ErrPolNotFound:              http.StatusNotFound,
 
 	// Legacy codes — same statuses MapErrorToHTTPStatus implied, with the
 	// BAD_REQUEST omission fixed (it previously fell through to 500).
