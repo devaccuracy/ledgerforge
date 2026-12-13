@@ -1,20 +1,23 @@
 name: Build and Publish Docker Image
 
 on:
-  push:
-    branches: ["main"]
   pull_request:
     branches: ["main"]
+  workflow_run:
+    workflows: ["Build and Test"]
+    types: [completed]
+    branches: ["main"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  checks:
-    uses: ./.github/workflows/go.yml
-
   push_to_registry:
-    needs: checks
+    if: github.event_name == 'pull_request' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
     name: Build (and push when allowed)
     runs-on: ubuntu-latest
     permissions:
@@ -24,8 +27,11 @@ jobs:
     steps:
       - name: Check out the repo
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
 
       - name: Set up QEMU
+        if: github.event_name != 'pull_request'
         uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
@@ -55,12 +61,12 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           build-args: |
-            VERSION=main-${{ github.sha }}
-            COMMIT=${{ github.sha }}
+            VERSION=main-${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+            COMMIT=${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
