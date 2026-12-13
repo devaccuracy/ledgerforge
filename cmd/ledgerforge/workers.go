@@ -338,7 +338,7 @@ func (b *ledgerforgeInstance) processInflightExpiry(cxt context.Context, t *asyn
 		switch ledgerforge.ClassifyInflightError(err) {
 		case "ALREADY_COMMITTED", "ALREADY_VOIDED", "NOT_INFLIGHT":
 			logrus.WithField("transaction_id", txnID).WithError(err).Debug("inflight expiry skipped; transaction already finalized")
-			return nil
+			return fmt.Errorf("%w: %w", err, asynq.SkipRetry)
 		}
 		return err
 	}
