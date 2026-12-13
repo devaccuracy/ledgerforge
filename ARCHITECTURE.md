@@ -67,7 +67,7 @@ transactions and balances. A dry-run projection does not lock in a future outcom
 
 ```mermaid
 flowchart LR
-  Client[Application client] --> API[HTTP authentication and API]
+  Client[Application / AI agent] --> API[HTTP auth, API & optional /mcp]
   Operator[Local MCP operator] --> MCP[Stdio MCP tools]
   API --> Core[Ledger orchestration]
   MCP --> Core
@@ -78,17 +78,19 @@ flowchart LR
   Worker --> Views[Search and webhook receivers]
 ```
 
-The HTTP master key has deployment-wide authority. Scoped keys govern API
-resource access. The local MCP process opens its own configured datasource;
-its write opt-in and tool confirmation are operator controls. With `--api-key`
-or `LEDGERFORGE_MCP_API_KEY`, tools resolve current key validity/scopes and carry
-that trusted principal into spending admission. Unbound MCP retains local
-deployment-level authority. Ordinary inflight holds reserve funds; policy-held
-transactions additionally require an independent persisted approval decision.
-Delegation ancestry constrains effective policies and shares ancestor capacity;
-approval decisions enforce the delegation-family rules in the
-[agent safety guide](docs/agent-safety.md).
-Keep database credentials and local MCP access within the operator's trust boundary.
+The HTTP master key has deployment-wide authority. Scoped keys govern API and
+remote `/mcp` resource access per request (`X-LedgerForge-Key` or
+`Authorization: Bearer` on `/mcp`), keeping database credentials out of agent
+runtimes. The local `ledgerforge-mcp` stdio process opens its own configured
+datasource; with `--api-key` or `LEDGERFORGE_MCP_API_KEY`, tools resolve
+current key validity/scopes and carry that trusted principal into spending
+admission. Unbound local stdio retains deployment-level authority. Ordinary
+inflight holds reserve funds; policy-held transactions additionally require an
+independent persisted approval decision within any configured `approval_ttl_seconds`.
+Delegation ancestry constrains effective policies, shares ancestor budgets and
+inherits subtree freeze state; approval decisions enforce the delegation-family
+rules in the [agent safety guide](docs/agent-safety.md).
+Keep database credentials and local stdio MCP access within the operator's trust boundary.
 
 Webhook receivers and outbound hook destinations are separate trust decisions.
 The dedicated `notification.webhook.signing_secret` authenticates delivery;
@@ -105,9 +107,9 @@ core dependencies. See [verification](docs/verification.md) and
 [agent safety](docs/agent-safety.md) for the independent evidence and approval
 trust boundaries.
 
-Audit sealing uses canonical v3, introduced directly on fresh installs and
-supported upgrades from main or earlier published releases. Retained v1/v2
-decoders verify explicitly supplied older-format records; they do not imply
+Audit sealing uses canonical v4 (which embeds v3 financial and execution-control
+evidence and adds immutable Know-Your-Agent provenance). Retained v1/v2/v3
+decoders verify older-format records byte-for-byte; they do not imply
 migration compatibility for unreleased development schemas. Replay
 checks economic consistency separately from chain/checkpoint evidence; neither
 authenticates real-world payment activity. Follow

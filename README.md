@@ -36,11 +36,13 @@
   <a href="https://ledgerforge.io/contact/us?interest=enterprise">Enterprise</a>
 </p>
 
-LedgerForge is an open-source double-entry ledger. It records wallet transfers,
-payouts, billing activity, reservations and refunds in exact integer units,
-backs that history with a verifiable audit chain, and enforces spending
-policies on every API key, including the keys your AI agents use. Use it
-through an HTTP API, a Go library or a local MCP server.
+LedgerForge is an open-source double-entry ledger built for fintech products and
+autonomous AI agents. It records wallet transfers, payouts, billing activity,
+reservations and refunds in exact integer units, seals financial postings and
+agent provenance into a verifiable audit chain, and enforces server-side
+spending policies on every API key. Connect through the HTTP API, a Go library,
+a remote Streamable HTTP MCP endpoint (`/mcp`), or the local `ledgerforge-mcp`
+binary.
 
 PostgreSQL stores the financial records and Redis runs queues and background
 workers; search and observability services are optional. LedgerForge records
@@ -58,25 +60,33 @@ remain application responsibilities.
   with deterministic allocation, so the legs always sum to the total.
 - **Usage-based billing:** record metered charges in exact units, queue or
   schedule them, and retry safely with idempotent references.
-- **AI agents moving money:** give each agent its own API key with currency
-  limits, allowlists, daily budgets and approval holds that the server
-  enforces, and connect agents through the [MCP server](docs/mcp.md).
+- **AI agents moving money:** give each agent a scoped API key with directional
+  allowlists, multi-window budgets, velocity caps, approval holds with TTLs and
+  an instant subtree kill switch — then connect cloud or local agents over
+  [MCP](docs/mcp.md) with zero database credentials in agent environments.
 
 ## Why LedgerForge
 
 - **Exact money:** integer postings, explicit precision and deterministic
   splits; see the [accounting guarantees](#accounting-guarantees).
-- **A verifiable ledger:** read-only `ledgerforge verify` replays accounting
-  evidence. Versioned audit chains and exportable checkpoints support
+- **A verifiable ledger with agent provenance:** read-only `ledgerforge verify`
+  replays accounting evidence. Canonical v4 hash chains seal both postings and
+  Know-Your-Agent (KYA) provenance (initiator key, delegation root, policy
+  admission, approver and intent hash), with exportable checkpoints for
   `audit verify --anchor` against independently retained roots. See the
-  [verification guide](docs/verification.md) for coverage and legacy limits.
-- **Agent guardrails:** per-key currency and precision limits, balance and
-  ledger allowlists, durable daily reservations and approval holds, enforced by
-  the server rather than the client. Delegated keys inherit restrictions and
-  share ancestor budgets. Bind MCP to an API key and keep independent approver
-  credentials outside the agent's authority. See
-  [agent safety](docs/agent-safety.md) and the
+  [verification guide](docs/verification.md).
+- **Server-enforced agent guardrails:** per-key currency and precision limits,
+  directional source/destination allowlists, hourly/daily/lifetime budgets,
+  per-leg velocity limits, policy-aware dry-run previews, canonical `POL_*`
+  error codes, signed `policy.*` webhooks, independent approval holds with
+  `approval_ttl_seconds` and a reversible subtree kill switch
+  (`/policies/:id/freeze`). Delegated keys inherit restrictions and share
+  ancestor budgets. See [agent safety](docs/agent-safety.md) and the
   [executable policy example](examples/agent-policy/README.md).
+- **Remote and local MCP:** mount stateless Streamable HTTP MCP directly on the
+  API server (`/mcp`) with per-request API-key authentication and read-only
+  preview, filter and audit tools, or run `ledgerforge-mcp` locally over stdio.
+  See the [MCP guide](docs/mcp.md).
 - **A hardened API:** owner-bound key management, constrained delegation,
   authoritative revocation checks, bounded input and sanitized backend errors.
   Dedicated webhook signing secrets and destination controls protect outbound

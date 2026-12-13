@@ -48,10 +48,11 @@ the [quickstart](../examples/quickstart/README.md), then read
 
 ## Put AI agents on the ledger
 
-- [Agent safety](agent-safety.md): per-key spending policies, shared budgets,
-  independent approval holds and the threat model.
-- [MCP server](mcp.md): run `ledgerforge-mcp`, configure clients, bind it to an
-  API key and enable write tools deliberately.
+- [Agent safety](agent-safety.md): directional allowlists, multi-window and
+  velocity limits, shared budgets, subtree kill switch, independent approval
+  holds with TTLs, policy webhooks and the threat model.
+- [MCP server](mcp.md): enable remote Streamable HTTP `/mcp` or run local
+  `ledgerforge-mcp`, bind API keys and use preview, filter and audit tools.
 
 ## Examples
 
