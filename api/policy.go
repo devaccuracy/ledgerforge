@@ -18,19 +18,22 @@ package api
 
 import (
 	"errors"
+	"io"
 	"net/http"
+	"strings"
 
+	"github.com/devaccuracy/ledgerforge/internal/apierror"
 	"github.com/devaccuracy/ledgerforge/internal/policy"
 	"github.com/devaccuracy/ledgerforge/model"
 	"github.com/gin-gonic/gin"
 )
 
 func policyError(c *gin.Context, err error) {
-	if errors.Is(err, policy.ErrDenied) || errors.Is(err, policy.ErrApprovalRequired) || errors.Is(err, policy.ErrIdentityConflict) {
-		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
-		return
-	}
-	c.JSON(http.StatusBadRequest, gin.H{"error": "policy operation could not be completed"})
+	respondError(c, err,
+		withUpgrade(apierror.ErrGenNotFound, apierror.ErrPolNotFound),
+		withDefault(apierror.ErrPolValidation),
+		withFallbackMessage("policy operation could not be completed"),
+	)
 }
 
 func requirePolicyManager(c *gin.Context) bool {
@@ -41,18 +44,34 @@ func requirePolicyManager(c *gin.Context) bool {
 	return false
 }
 
+type policyReasonRequest struct {
+	Reason string `json:"reason"`
+}
+
+func bindOptionalReason(c *gin.Context) (string, bool) {
+	if c.Request == nil || c.Request.Body == nil {
+		return "", true
+	}
+	var req policyReasonRequest
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		respondCode(c, apierror.ErrGenMalformedRequest, "invalid JSON request body", nil)
+		return "", false
+	}
+	return strings.TrimSpace(req.Reason), true
+}
+
 func (a Api) PutKeyPolicy(c *gin.Context) {
 	if !requirePolicyManager(c) {
 		return
 	}
 	var p model.KeyPolicy
 	if err := c.ShouldBindJSON(&p); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid policy JSON"})
+		respondCode(c, apierror.ErrGenMalformedRequest, "invalid policy JSON", nil)
 		return
 	}
 	p.APIKeyID = c.Param("id")
 	if err := policy.Validate(p); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		respondCode(c, apierror.ErrPolValidation, err.Error(), nil)
 		return
 	}
 	result, err := a.ledgerforge.PutKeyPolicy(c.Request.Context(), p)
@@ -86,6 +105,34 @@ func (a Api) DeleteKeyPolicy(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+func (a Api) FreezeKeyPolicy(c *gin.Context) {
+	if !requirePolicyManager(c) {
+		return
+	}
+	reason, ok := bindOptionalReason(c)
+	if !ok {
+		return
+	}
+	state, err := a.ledgerforge.FreezeKeyPolicy(c.Request.Context(), c.Param("id"), reason)
+	if err != nil {
+		policyError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, state)
+}
+
+func (a Api) UnfreezeKeyPolicy(c *gin.Context) {
+	if !requirePolicyManager(c) {
+		return
+	}
+	state, err := a.ledgerforge.UnfreezeKeyPolicy(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		policyError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, state)
+}
+
 func (a Api) EffectivePolicy(c *gin.Context) {
 	key := policy.FromContext(c.Request.Context()).APIKeyID
 	if key == "" {
@@ -117,7 +164,11 @@ func (a Api) ListPolicyApprovals(c *gin.Context) {
 func (a Api) ApprovePolicyTransaction(c *gin.Context) { a.decidePolicy(c, true) }
 func (a Api) RejectPolicyTransaction(c *gin.Context)  { a.decidePolicy(c, false) }
 func (a Api) decidePolicy(c *gin.Context, approve bool) {
-	result, err := a.ledgerforge.DecidePolicyApproval(c.Request.Context(), c.Param("id"), approve)
+	reason, ok := bindOptionalReason(c)
+	if !ok {
+		return
+	}
+	result, err := a.ledgerforge.DecidePolicyApprovalWithReason(c.Request.Context(), c.Param("id"), approve, reason)
 	if err != nil {
 		policyError(c, err)
 		return

@@ -1,10 +1,42 @@
 # LedgerForge MCP server
 
-`ledgerforge-mcp` exposes a configured LedgerForge deployment as a local Model
-Context Protocol (MCP) server over standard input and output. It uses the same
-LedgerForge configuration and database connection as the main service.
+LedgerForge exposes its financial workflows through the Model Context Protocol
+(MCP) in two ways:
 
-## Build and run
+1. **Remote Streamable HTTP (`/mcp`)** mounted directly on the LedgerForge HTTP
+   server (`mcp.enabled: true`), authenticated per request with scoped API keys
+   (`X-LedgerForge-Key` or `Authorization: Bearer <key>`) so cloud agents never
+   need database credentials.
+2. **Local stdio (`ledgerforge-mcp`)**, a local subprocess using the same
+   LedgerForge configuration and database connection as the main service.
+
+## Remote Streamable HTTP (recommended for production agents)
+
+Enable the HTTP MCP endpoint in `ledgerforge.json` (or via environment variables
+`LEDGERFORGE_MCP_ENABLED=true`, `LEDGERFORGE_MCP_PATH=/mcp`,
+`LEDGERFORGE_MCP_ALLOW_WRITES=false`):
+
+```json
+{
+  "server": {
+    "secure": true,
+    "secret_key": "<master secret>"
+  },
+  "mcp": {
+    "enabled": true,
+    "path": "/mcp",
+    "allow_writes": false
+  }
+}
+```
+
+Every MCP request authenticates through `AuthMiddleware`, resolves that key's
+scopes and effective spending policy per call, and enforces fail-closed
+authentication on tools, resources, and prompts. Agents connect with standard
+Streamable HTTP MCP clients sending `Authorization: Bearer <agent key>` or
+`X-LedgerForge-Key: <agent key>`.
+
+## Local stdio build and run
 
 ```bash
 go build -o ledgerforge-mcp ./cmd/ledgerforge-mcp
@@ -14,7 +46,7 @@ go build -o ledgerforge-mcp ./cmd/ledgerforge-mcp
 Standard output is reserved for MCP protocol messages. Logs and audit events
 are written to standard error.
 
-## Client configuration
+## Local stdio client configuration
 
 For a local MCP client that uses TOML configuration:
 
@@ -24,9 +56,10 @@ command = "/absolute/path/to/ledgerforge-mcp"
 args = ["--config", "/absolute/path/to/ledgerforge.json"]
 ```
 
-The server does not expose an HTTP endpoint. Run it as a local subprocess or
-behind a separately authenticated MCP transport; never expose its stdio stream
-through an unauthenticated proxy.
+For stdio mode, run it as a local subprocess or behind a separately
+authenticated MCP transport; never expose its stdio stream through an
+unauthenticated proxy. Use the built-in Streamable HTTP `/mcp` endpoint for
+remote and multi-agent deployments.
 
 ## Financial workflows
 
@@ -39,10 +72,18 @@ Use the higher-level tools for normal financial work:
 | Need | MCP capability |
 | --- | --- |
 | Find an account or wallet | `ledgerforge_find_balance` by indicator and currency |
+| Filter balances or transactions | `ledgerforge_filter_balances` and `ledgerforge_filter_transactions` with bounded structured filters |
+| Simulate a transfer, refund, or batch | `ledgerforge_preview_transfer`, `ledgerforge_preview_refund`, and `ledgerforge_preview_bulk_transfers` (balance + policy projection, read-only) |
 | Investigate a payment | `ledgerforge_get_transaction_context`, which includes source and destination balance summaries |
 | Audit a past position | `ledgerforge_get_balance_at_time` using snapshots or source transactions |
+| Inspect hash-chain status | `ledgerforge_get_audit_status` (`verify: true` requires administrator authority over HTTP) |
 | Use LedgerForge data as context | `ledgerforge://ledgers/{ledger_id}`, `ledgerforge://balances/{balance_id}`, and `ledgerforge://transactions/{transaction_id}` resources |
 | Guide an agent safely | `ledgerforge_investigate_balance`, `ledgerforge_investigate_transaction`, and `ledgerforge_prepare_transfer` prompts |
+
+Write tools also accept optional `rationale`, `task_id`, and `trace_id` intent
+fields, which are persisted on policy admissions and sealed into canonical v4
+provenance. Policy denials return structured JSON payloads (`error_code` using
+`POL_*` codes, `message`, and exact minor-unit `details`).
 
 Every balance and transaction result includes an exact `*_minor` summary. These
 values are base-10 integer strings and are the source of truth for accounting

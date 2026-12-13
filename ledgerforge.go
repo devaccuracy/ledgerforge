@@ -36,28 +36,34 @@ import (
 )
 
 const (
-	InflightActionCommit  = core.InflightActionCommit
-	InflightActionVoid    = core.InflightActionVoid
-	IndexModeRefresh      = core.IndexModeRefresh
-	BulkInflightCommit    = core.BulkInflightCommit
-	BulkInflightVoid      = core.BulkInflightVoid
-	GeneralLedgerID       = core.GeneralLedgerID
-	LineageProviderKey    = core.LineageProviderKey
-	LineageFundAllocation = core.LineageFundAllocation
-	AllocationFIFO        = core.AllocationFIFO
-	AllocationLIFO        = core.AllocationLIFO
-	AllocationProp        = core.AllocationProp
-	StatusQueued          = core.StatusQueued
-	StatusApplied         = core.StatusApplied
-	StatusScheduled       = core.StatusScheduled
-	StatusRejected        = core.StatusRejected
-	StatusInflight        = core.StatusInflight
-	StatusVoid            = core.StatusVoid
-	StatusCommit          = core.StatusCommit
-	StatusStarted         = core.StatusStarted
-	StatusInProgress      = core.StatusInProgress
-	StatusCompleted       = core.StatusCompleted
-	StatusFailed          = core.StatusFailed
+	InflightActionCommit               = core.InflightActionCommit
+	InflightActionVoid                 = core.InflightActionVoid
+	IndexModeRefresh                   = core.IndexModeRefresh
+	BulkInflightCommit                 = core.BulkInflightCommit
+	BulkInflightVoid                   = core.BulkInflightVoid
+	GeneralLedgerID                    = core.GeneralLedgerID
+	LineageProviderKey                 = core.LineageProviderKey
+	LineageFundAllocation              = core.LineageFundAllocation
+	AllocationFIFO                     = core.AllocationFIFO
+	AllocationLIFO                     = core.AllocationLIFO
+	AllocationProp                     = core.AllocationProp
+	StatusQueued                       = core.StatusQueued
+	StatusApplied                      = core.StatusApplied
+	StatusScheduled                    = core.StatusScheduled
+	StatusRejected                     = core.StatusRejected
+	StatusInflight                     = core.StatusInflight
+	StatusVoid                         = core.StatusVoid
+	StatusCommit                       = core.StatusCommit
+	StatusStarted                      = core.StatusStarted
+	StatusInProgress                   = core.StatusInProgress
+	StatusCompleted                    = core.StatusCompleted
+	StatusFailed                       = core.StatusFailed
+	WebhookEventPolicyApprovalRequired = core.WebhookEventPolicyApprovalRequired
+	WebhookEventPolicyApproved         = core.WebhookEventPolicyApproved
+	WebhookEventPolicyRejected         = core.WebhookEventPolicyRejected
+	WebhookEventPolicyDenied           = core.WebhookEventPolicyDenied
+	WebhookEventPolicyFrozen           = core.WebhookEventPolicyFrozen
+	WebhookEventPolicyUnfrozen         = core.WebhookEventPolicyUnfrozen
 )
 
 type (

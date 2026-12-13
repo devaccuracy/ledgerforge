@@ -115,6 +115,7 @@ func (l *LedgerForge) QueueTransaction(ctx context.Context, transaction *model.T
 	}
 
 	// If SkipQueue is true, process synchronously
+	var queuedExpiryTargets []*model.Transaction
 	if transaction.SkipQueue {
 		_, err := l.processTxns(ctx, transaction, transactions, originalTxnID, originalRef)
 		if err != nil {
@@ -156,17 +157,27 @@ func (l *LedgerForge) QueueTransaction(ctx context.Context, transaction *model.T
 			span.RecordError(err)
 			return nil, err
 		}
+		queuedExpiryTargets = queueTransactions
 	}
 
 	span.AddEvent("Transaction successfully queued", trace.WithAttributes(
 		attribute.String("transaction.id", transaction.TransactionID),
 	))
 
-	if !transaction.InflightExpiryDate.IsZero() {
-		err = l.queue.QueueInflightExpiry(ctx, transaction)
-		if err != nil {
-			span.RecordError(err)
-			return nil, l.logAndRecordError(span, "failed to queue inflight expiry", err)
+	// When SkipQueue is true, RecordTransaction already scheduled inflight expiry
+	// for each persisted INFLIGHT row (single or split leg). When SkipQueue is
+	// false, schedule expiry against each enqueued copy's transaction ID (the
+	// actual INFLIGHT row the worker will persist), never the QUEUED parent or
+	// unpersisted split group parent.
+	if !transaction.SkipQueue && l.queue != nil {
+		for _, target := range queuedExpiryTargets {
+			if target == nil || target.InflightExpiryDate.IsZero() {
+				continue
+			}
+			if err := l.queue.QueueInflightExpiry(ctx, target); err != nil {
+				span.RecordError(err)
+				return nil, l.logAndRecordError(span, "failed to queue inflight expiry", err)
+			}
 		}
 	}
 

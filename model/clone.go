@@ -111,5 +111,10 @@ func (transaction *Transaction) Clone() *Transaction {
 		copy(clone.GroupIds, transaction.GroupIds)
 	}
 
+	if transaction.Provenance != nil {
+		p := *transaction.Provenance
+		clone.Provenance = &p
+	}
+
 	return &clone
 }

@@ -19,6 +19,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -35,9 +36,9 @@ const chainKey = "global"
 // the global hash chain in a single DB transaction. It locks the one chain_state
 // row FOR UPDATE (serializing every chainer instance — a second writer blocks,
 // then re-reads the advanced head), scans unchained rows older than cutoff in id
-// order, links each onto the head with canonical v3, writes their
-// chain_* columns, and advances chain_state — all atomically, so a crash mid
-// batch loses nothing. Returns the number of rows sealed.
+// order, links each onto the head with canonical v4 (model.CurrentChainVersion),
+// writes their chain_* columns, and advances chain_state — all atomically, so a
+// crash mid batch loses nothing. Returns the number of rows sealed.
 func (d Datasource) ChainPendingTransactions(ctx context.Context, cutoff time.Time, batchSize int) (int, error) {
 	if batchSize <= 0 {
 		return 0, fmt.Errorf("chain batch size must be positive")
@@ -82,7 +83,7 @@ func (d Datasource) ChainPendingTransactions(ctx context.Context, cutoff time.Ti
 			return 0, fmt.Errorf("read unchained transaction: %w", err)
 		}
 		prev := head
-		head, err = model.ComputeChainHashVersion(3, prev, r)
+		head, err = model.ComputeChainHashVersion(model.CurrentChainVersion, prev, r)
 		if err != nil {
 			_ = rows.Close()
 			return 0, err
@@ -106,13 +107,13 @@ func (d Datasource) ChainPendingTransactions(ctx context.Context, cutoff time.Ti
 	}
 
 	stmt, err := tx.PrepareContext(ctx,
-		`UPDATE ledgerforge.transactions SET chain_seq = $1, chain_prev_hash = $2, chain_hash = $3, chain_version = 3 WHERE id = $4 AND chain_seq IS NULL`)
+		`UPDATE ledgerforge.transactions SET chain_seq = $1, chain_prev_hash = $2, chain_hash = $3, chain_version = $4 WHERE id = $5 AND chain_seq IS NULL`)
 	if err != nil {
 		return 0, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to prepare chain update", err)
 	}
 	defer func() { _ = stmt.Close() }()
 	for _, l := range batch {
-		if _, err := stmt.ExecContext(ctx, l.seq, l.prevHash, l.hash, l.id); err != nil {
+		if _, err := stmt.ExecContext(ctx, l.seq, l.prevHash, l.hash, model.CurrentChainVersion, l.id); err != nil {
 			return 0, apierror.NewAPIError(apierror.ErrInternalServer, "Failed to write chain link", err)
 		}
 
@@ -270,6 +271,12 @@ func (d Datasource) VerifyChainSnapshotWithAnchors(ctx context.Context, progress
 	if err != nil {
 		return result, err
 	}
+	type provenanceCheck struct {
+		seq   int64
+		txnID string
+		prov  model.TransactionProvenance
+	}
+	var provenanceChecks []provenanceCheck
 	var count int64
 	for rows.Next() {
 		var ct model.ChainedTransaction
@@ -290,6 +297,15 @@ func (d Datasource) VerifyChainSnapshotWithAnchors(ctx context.Context, progress
 		} else if hash != ct.ChainHash {
 			add(ct.ChainSeq, ct.Row.TransactionID, "live financial data does not match stored chain_hash")
 		}
+		if ct.CanonicalVersion >= 4 && ct.Row.ExecutionControls != "" {
+			if controls, decErr := model.DecodeExecutionControls([]byte(ct.Row.ExecutionControls)); decErr == nil && controls.Provenance != nil && !controls.Provenance.IsEmpty() && controls.Provenance.PolicyAdmissionID != "" {
+				provenanceChecks = append(provenanceChecks, provenanceCheck{
+					seq:   ct.ChainSeq,
+					txnID: ct.Row.TransactionID,
+					prov:  *controls.Provenance,
+				})
+			}
+		}
 		if root, ok := roots[ct.ChainSeq]; ok {
 			if root != ct.ChainHash {
 				add(ct.ChainSeq, ct.Row.TransactionID, "checkpoint root does not match chain")
@@ -305,6 +321,37 @@ func (d Datasource) VerifyChainSnapshotWithAnchors(ctx context.Context, progress
 	_ = rows.Close()
 	if err != nil {
 		return result, err
+	}
+	for _, chk := range provenanceChecks {
+		var admAPIKeyID, admDecision, admDecidedBy, admIntentHash string
+		var admVersion int64
+		err := tx.QueryRowContext(ctx,
+			`SELECT COALESCE(api_key_id, ''), COALESCE(version, 0), COALESCE(decision, ''), COALESCE(decided_by, ''), COALESCE(intent_hash, '')
+			 FROM ledgerforge.policy_admissions WHERE admission_id = $1`,
+			chk.prov.PolicyAdmissionID,
+		).Scan(&admAPIKeyID, &admVersion, &admDecision, &admDecidedBy, &admIntentHash)
+		if errors.Is(err, sql.ErrNoRows) {
+			add(chk.seq, chk.txnID, "sealed KYA provenance references missing policy admission")
+			continue
+		}
+		if err != nil {
+			return result, err
+		}
+		if chk.prov.InitiatorKeyID != "" && chk.prov.InitiatorKeyID != admAPIKeyID {
+			add(chk.seq, chk.txnID, "sealed KYA initiator_key_id does not match policy admission")
+		}
+		if chk.prov.PolicyVersion != 0 && chk.prov.PolicyVersion != admVersion {
+			add(chk.seq, chk.txnID, "sealed KYA policy_version does not match policy admission")
+		}
+		if chk.prov.IntentHash != "" && admIntentHash != "" && chk.prov.IntentHash != admIntentHash {
+			add(chk.seq, chk.txnID, "sealed KYA intent_hash does not match policy admission")
+		}
+		if chk.prov.ApproverKeyID != "" && admDecision != "approved" {
+			add(chk.seq, chk.txnID, "sealed KYA approver_key_id claims approval for non-approved admission")
+		}
+		if chk.prov.ApproverKeyID != "" && admDecidedBy != "" && chk.prov.ApproverKeyID != admDecidedBy {
+			add(chk.seq, chk.txnID, "sealed KYA approver_key_id does not match policy admission decided_by")
+		}
 	}
 	result.HeadHash = head
 	if count != state.LastSeq || result.LastSeq != state.LastSeq || head != state.HeadHash {

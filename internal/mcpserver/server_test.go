@@ -20,10 +20,16 @@ func TestReadOnlyServerExposesOnlyReadTools(t *testing.T) {
 	require.NoError(t, err)
 
 	names := toolNames(tools.Tools)
-	require.Len(t, names, 12)
+	require.Len(t, names, 18)
 	require.Contains(t, names, "ledgerforge_get_ledger")
 	require.Contains(t, names, "ledgerforge_get_transaction_context")
 	require.Contains(t, names, "ledgerforge_get_transaction_lineage")
+	require.Contains(t, names, "ledgerforge_preview_transfer")
+	require.Contains(t, names, "ledgerforge_preview_refund")
+	require.Contains(t, names, "ledgerforge_preview_bulk_transfers")
+	require.Contains(t, names, "ledgerforge_filter_transactions")
+	require.Contains(t, names, "ledgerforge_filter_balances")
+	require.Contains(t, names, "ledgerforge_get_audit_status")
 	require.NotContains(t, names, "ledgerforge_queue_transaction")
 	require.NotContains(t, names, "ledgerforge_transfer_funds")
 }
@@ -33,7 +39,7 @@ func TestWriteEnabledServerExecutesCreateLedger(t *testing.T) {
 	session := connect(t, New(service, Options{AllowWrites: true}))
 	tools, err := session.ListTools(context.Background(), nil)
 	require.NoError(t, err)
-	require.Len(t, tools.Tools, 20)
+	require.Len(t, tools.Tools, 26)
 
 	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{
 		Name:      "ledgerforge_create_ledger",

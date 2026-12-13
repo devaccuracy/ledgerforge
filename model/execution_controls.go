@@ -23,6 +23,27 @@ import (
 	"time"
 )
 
+// TransactionProvenance captures immutable Know-Your-Agent (KYA) authorization
+// provenance sealed into execution_controls and canonical chain v4.
+type TransactionProvenance struct {
+	InitiatorKeyID    string `json:"initiator_key_id,omitempty"`
+	DelegationRootID  string `json:"delegation_root_id,omitempty"`
+	PolicyAdmissionID string `json:"policy_admission_id,omitempty"`
+	PolicyVersion     int64  `json:"policy_version,omitempty"`
+	ApproverKeyID     string `json:"approver_key_id,omitempty"`
+	IntentHash        string `json:"intent_hash,omitempty"`
+	TaskID            string `json:"task_id,omitempty"`
+}
+
+// IsEmpty reports whether any provenance field is populated.
+func (p *TransactionProvenance) IsEmpty() bool {
+	if p == nil {
+		return true
+	}
+	return p.InitiatorKeyID == "" && p.DelegationRootID == "" && p.PolicyAdmissionID == "" &&
+		p.PolicyVersion == 0 && p.ApproverKeyID == "" && p.IntentHash == "" && p.TaskID == ""
+}
+
 // ExecutionControls is stored in an immutable JSONB column. It is independent
 // of customer metadata, including for recovery and queued execution.
 type ExecutionControls struct {
@@ -42,6 +63,7 @@ type ExecutionControls struct {
 	Destinations       []Distribution         `json:"destinations"`
 	InflightExpiryDate time.Time              `json:"inflight_expiry_date"`
 	InflightCommitDate time.Time              `json:"inflight_commit_date"`
+	Provenance         *TransactionProvenance `json:"provenance,omitempty"`
 }
 
 func (t *Transaction) ExecutionControls() ExecutionControls {
@@ -51,10 +73,16 @@ func (t *Transaction) ExecutionControls() ExecutionControls {
 			reserved[key] = value
 		}
 	}
+	var prov *TransactionProvenance
+	if t.Provenance != nil && !t.Provenance.IsEmpty() {
+		copied := *t.Provenance
+		prov = &copied
+	}
 	return ExecutionControls{
 		ReservedMetadata: reserved, EconomicVersion: 1, AllowOverdraft: t.AllowOverdraft, Inflight: t.Inflight, Atomic: t.Atomic, SkipQueue: t.SkipQueue, SkipBalanceUpdate: t.SkipBalanceUpdate,
 		ParentKind: t.ParentKind, QueuedParent: t.QueuedParent, QueueLane: t.QueueLane, ShadowFor: t.ShadowFor, GroupIDs: t.GroupIds, Sources: t.Sources, Destinations: t.Destinations,
 		InflightExpiryDate: t.InflightExpiryDate.UTC(), InflightCommitDate: t.InflightCommitDate.UTC(),
+		Provenance: prov,
 	}
 }
 
@@ -67,6 +95,10 @@ func (c ExecutionControls) Apply(t *Transaction) {
 	t.ParentKind, t.QueuedParent, t.QueueLane, t.ShadowFor = c.ParentKind, c.QueuedParent, c.QueueLane, c.ShadowFor
 	t.GroupIds, t.Sources, t.Destinations = c.GroupIDs, c.Sources, c.Destinations
 	t.InflightExpiryDate, t.InflightCommitDate = c.InflightExpiryDate, c.InflightCommitDate
+	if c.Provenance != nil && !c.Provenance.IsEmpty() {
+		copied := *c.Provenance
+		t.Provenance = &copied
+	}
 }
 
 // ExecutionMetadata returns immutable internal lineage decisions after a DB
@@ -136,7 +168,7 @@ func DecodeTransactionMetadata(data []byte, t *Transaction) error {
 func ValidateCustomerTransactionMetadata(metadata map[string]interface{}) error {
 	for key := range metadata {
 		switch strings.ToLower(key) {
-		case "allow_overdraft", "overdraft_limit", "inflight", "atomic", "skip_queue", "skip_balance_update", "queue_action", "queue_lane", "queue_pair_key", "queued_parent_transaction", "queued_parent", "parent_kind", "shadow_for", "_shadow_for", "group_ids", "sources", "destinations", "scheduled_for", "inflight_expiry_date", "inflight_commit_date", "__execution_controls", "economic_version", "execution_metadata", "ledgerforge_lineage_provider", "ledgerforge_fund_allocation", "_lineage_type", "_provider", "_main_balance", "_allocation":
+		case "allow_overdraft", "overdraft_limit", "inflight", "atomic", "skip_queue", "skip_balance_update", "queue_action", "queue_lane", "queue_pair_key", "queued_parent_transaction", "queued_parent", "parent_kind", "shadow_for", "_shadow_for", "group_ids", "sources", "destinations", "scheduled_for", "inflight_expiry_date", "inflight_commit_date", "__execution_controls", "economic_version", "execution_metadata", "ledgerforge_lineage_provider", "ledgerforge_fund_allocation", "_lineage_type", "_provider", "_main_balance", "_allocation", "provenance":
 			return fmt.Errorf("reserved transaction execution metadata key: %s", key)
 		}
 		if strings.HasPrefix(strings.ToLower(key), "policy_") || strings.HasPrefix(strings.ToLower(key), "recovery_") {

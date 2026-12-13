@@ -25,10 +25,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/devaccuracy/ledgerforge/internal/apierror"
 	"github.com/devaccuracy/ledgerforge/internal/policy"
 	"github.com/devaccuracy/ledgerforge/model"
 	"github.com/stretchr/testify/require"
 )
+
+func policyIntPtr(v int) *int { return &v }
 
 func policyTestStore(t *testing.T) (*Datasource, string) {
 	t.Helper()
@@ -39,6 +42,8 @@ func policyTestStore(t *testing.T) (*Datasource, string) {
 		_, _ = d.Conn.ExecContext(ctx, `DELETE FROM ledgerforge.policy_bindings WHERE admission_id IN (SELECT admission_id FROM ledgerforge.policy_admissions WHERE api_key_id=$1)`, key)
 		_, _ = d.Conn.ExecContext(ctx, `DELETE FROM ledgerforge.policy_admissions WHERE api_key_id=$1`, key)
 		_, _ = d.Conn.ExecContext(ctx, `DELETE FROM ledgerforge.policy_usage WHERE api_key_id=$1`, key)
+		_, _ = d.Conn.ExecContext(ctx, `DELETE FROM ledgerforge.policy_usage_hourly WHERE api_key_id=$1`, key)
+		_, _ = d.Conn.ExecContext(ctx, `DELETE FROM ledgerforge.policy_usage_lifetime WHERE api_key_id=$1`, key)
 		_, _ = d.Conn.ExecContext(ctx, `DELETE FROM ledgerforge.policy_rules WHERE api_key_id=$1`, key)
 		_, _ = d.Conn.ExecContext(ctx, `DELETE FROM ledgerforge.key_policies WHERE api_key_id=$1`, key)
 	})
@@ -318,4 +323,301 @@ func TestPolicyDelegatedAuthLookupPreservesAncestryPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "20", capacity[0].Used)
 	require.Equal(t, "80", *capacity[0].Remaining)
+}
+
+func TestPolicyFreezeMultiWindowVelocityAndSimulationPostgres(t *testing.T) {
+	d, key := policyTestStore(t)
+	ctx := context.Background()
+	master := policy.Principal{Master: true}
+
+	// Freezing a key with no rules still blocks admission and simulation.
+	state, err := d.FreezeKeyPolicy(ctx, key, master, "kill switch test")
+	require.NoError(t, err)
+	require.True(t, state.Frozen)
+	require.Equal(t, "kill switch test", state.Reason)
+
+	gp, err := d.GetKeyPolicy(ctx, key)
+	require.NoError(t, err)
+	require.NotNil(t, gp)
+	require.True(t, gp.Frozen)
+
+	_, err = d.AdmitPolicy(ctx, key, "frozen-admit", []model.PolicyLeg{policyTestLeg(key+"frz", "10")})
+	require.ErrorIs(t, err, policy.ErrDenied)
+	v, ok := policy.ExtractViolation(err)
+	require.True(t, ok)
+	require.Equal(t, apierror.ErrPolFrozen, v.Code)
+
+	proj, err := d.SimulatePolicy(ctx, key, []model.PolicyLeg{policyTestLeg(key+"frz-sim", "10")})
+	require.NoError(t, err)
+	require.NotNil(t, proj)
+	require.Equal(t, "denied", proj.Outcome)
+	require.Equal(t, string(apierror.ErrPolFrozen), proj.Code)
+
+	// Unfreezing a key that had no rules restores clean nil policy.
+	state, err = d.UnfreezeKeyPolicy(ctx, key, master)
+	require.NoError(t, err)
+	require.False(t, state.Frozen)
+	gp, err = d.GetKeyPolicy(ctx, key)
+	require.NoError(t, err)
+	require.Nil(t, gp)
+
+	// Configure multi-window limits, velocity caps, directional allowlists, and approval TTL.
+	_, err = d.PutKeyPolicy(ctx, model.KeyPolicy{
+		APIKeyID:              key,
+		SourceBalanceIDs:      []string{"source"},
+		DestinationBalanceIDs: []string{"destination"},
+		SourceLedgerIDs:       []string{"ledger"},
+		DestinationLedgerIDs:  []string{"ledger"},
+		Rules: []model.SpendingRule{{
+			Currency:           "USD",
+			Precision:          100,
+			MaxTransaction:     "50",
+			HourlyLimit:        "60",
+			DailyLimit:         "100",
+			LifetimeLimit:      "200",
+			MaxTxnsPerHour:     policyIntPtr(3),
+			MaxTxnsPerDay:      policyIntPtr(5),
+			ApprovalAbove:      "30",
+			ApprovalTTLSeconds: policyIntPtr(180),
+		}},
+	})
+	require.NoError(t, err)
+
+	// Directional allowlist denial returns POL_BALANCE_NOT_ALLOWED.
+	badDir := policyTestLeg(key+"bad-dir", "10")
+	badDir.Source = "destination"
+	badDir.Destination = "source"
+	_, err = d.AdmitPolicy(ctx, key, "bad-dir", []model.PolicyLeg{badDir})
+	require.ErrorIs(t, err, policy.ErrDenied)
+	v, ok = policy.ExtractViolation(err)
+	require.True(t, ok)
+	require.Equal(t, apierror.ErrPolBalanceNotAllowed, v.Code)
+
+	// SimulatePolicy is read-only and predicts approval_required + TTL.
+	proj, err = d.SimulatePolicy(ctx, key, []model.PolicyLeg{policyTestLeg(key+"sim-hold", "35")})
+	require.NoError(t, err)
+	require.Equal(t, "approval_required", proj.Outcome)
+	require.NotNil(t, proj.ApprovalTTLSeconds)
+	require.Equal(t, 180, *proj.ApprovalTTLSeconds)
+	require.Len(t, proj.RemainingAfter, 1)
+	require.Equal(t, "65", *proj.RemainingAfter[0].Remaining)
+	require.Equal(t, "25", *proj.RemainingAfter[0].HourlyRemaining)
+	require.Equal(t, "165", *proj.RemainingAfter[0].LifetimeRemaining)
+
+	// Split transaction (2 legs of same currency) counts as 2 legs against velocity caps.
+	intentCtx := policy.WithIntent(ctx, model.PolicyIntent{
+		Rationale: "split payout",
+		TaskID:    "task-42",
+		TraceID:   "trace-99",
+	})
+	a1, err := d.AdmitPolicy(intentCtx, key, "split-1", []model.PolicyLeg{
+		policyTestLeg(key+"split1a", "15"),
+		policyTestLeg(key+"split1b", "20"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, "pending", a1.Decision)
+	require.Equal(t, "split payout", a1.Rationale)
+	require.Equal(t, "task-42", a1.TaskID)
+	require.Equal(t, "trace-99", a1.TraceID)
+	require.NotEmpty(t, a1.IntentHash)
+	require.NotNil(t, a1.ExpiresAt)
+
+	// Self-approval returns POL_SELF_APPROVAL_DENIED.
+	_, err = d.DecidePolicyApproval(ctx, a1.ID, policy.Principal{APIKeyID: key, Scopes: []string{"approvals:write"}}, true)
+	require.ErrorIs(t, err, policy.ErrDenied)
+	v, ok = policy.ExtractViolation(err)
+	require.True(t, ok)
+	require.Equal(t, apierror.ErrPolSelfApprovalDenied, v.Code)
+
+	// Independent approval persists DecisionReason.
+	decided, err := d.DecidePolicyApproval(policy.WithDecisionReason(ctx, "approved by ops"), a1.ID, master, true)
+	require.NoError(t, err)
+	require.Equal(t, "approved", decided.Decision)
+	require.Equal(t, "approved by ops", decided.DecisionReason)
+
+	// Second txn within hourly limit (35 + 20 = 55 <= 60) succeeds (txn_count becomes 3).
+	_, err = d.AdmitPolicy(ctx, key, "txn-2", []model.PolicyLeg{policyTestLeg(key+"t2", "20")})
+	require.NoError(t, err)
+
+	// Third txn hits MaxTxnsPerHour = 3 with POL_VELOCITY_EXCEEDED.
+	_, err = d.AdmitPolicy(ctx, key, "txn-3", []model.PolicyLeg{policyTestLeg(key+"t3", "1")})
+	require.ErrorIs(t, err, policy.ErrDenied)
+	v, ok = policy.ExtractViolation(err)
+	require.True(t, ok)
+	require.Equal(t, apierror.ErrPolVelocityExceeded, v.Code)
+	require.Equal(t, "hour", v.Details["window"])
+	require.Equal(t, 1, v.Details["requested_count"])
+
+	// PolicyCapacity reports all windows and counts.
+	capRows, err := d.PolicyCapacity(ctx, key)
+	require.NoError(t, err)
+	require.Len(t, capRows, 1)
+	require.Equal(t, "55", capRows[0].Used)
+	require.Equal(t, "45", *capRows[0].Remaining)
+	require.Equal(t, "5", *capRows[0].HourlyRemaining)
+	require.Equal(t, "145", *capRows[0].LifetimeRemaining)
+	require.Equal(t, 3, capRows[0].Budgets[0].HourlyTxnCount)
+	require.Equal(t, 3, capRows[0].Budgets[0].DailyTxnCount)
+
+	// KeyDelegationRoot returns key itself for a root key.
+	rootID, err := d.KeyDelegationRoot(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, key, rootID)
+}
+
+func TestPolicyKillSwitchEscalationPreventionPostgres(t *testing.T) {
+	d := openRealTestDB(t)
+	ctx := context.Background()
+	scopes := []string{"api-keys:write", "policies:write", "transactions:write"}
+	root, err := d.CreateAPIKey(ctx, "ks-root", model.GenerateUUIDWithSuffix("owner"), scopes, time.Now().Add(time.Hour))
+	require.NoError(t, err)
+	rootPrincipal := policy.Principal{APIKeyID: root.APIKeyID, Scopes: scopes}
+	child, err := d.CreateAPIKey(policy.WithPrincipal(ctx, rootPrincipal), "ks-child", root.OwnerID, scopes, root.ExpiresAt)
+	require.NoError(t, err)
+	childPrincipal := policy.Principal{APIKeyID: child.APIKeyID, Scopes: scopes}
+	grandchild, err := d.CreateAPIKey(policy.WithPrincipal(ctx, childPrincipal), "ks-grandchild", root.OwnerID, scopes, root.ExpiresAt)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		for _, id := range []string{grandchild.APIKeyID, child.APIKeyID, root.APIKeyID} {
+			_, _ = d.Conn.ExecContext(ctx, `DELETE FROM ledgerforge.key_policies WHERE api_key_id=$1`, id)
+			_, _ = d.Conn.ExecContext(ctx, `DELETE FROM ledgerforge.api_keys WHERE api_key_id=$1`, id)
+		}
+	})
+
+	master := policy.Principal{Master: true}
+
+	// Master freezes child: neither root nor child may unfreeze or downgrade the freeze.
+	_, err = d.FreezeKeyPolicy(ctx, child.APIKeyID, master, "master incident freeze")
+	require.NoError(t, err)
+
+	_, err = d.UnfreezeKeyPolicy(ctx, child.APIKeyID, rootPrincipal)
+	require.ErrorIs(t, err, policy.ErrDenied)
+	v, ok := policy.ExtractViolation(err)
+	require.True(t, ok)
+	require.Equal(t, apierror.ErrPolDenied, v.Code)
+
+	_, err = d.FreezeKeyPolicy(ctx, child.APIKeyID, rootPrincipal, "downgrade attempt")
+	require.ErrorIs(t, err, policy.ErrDenied)
+	v, ok = policy.ExtractViolation(err)
+	require.True(t, ok)
+	require.Equal(t, apierror.ErrPolDenied, v.Code)
+
+	// Frozen child cannot unfreeze itself or manage freeze state of its descendants.
+	_, err = d.UnfreezeKeyPolicy(ctx, child.APIKeyID, childPrincipal)
+	require.ErrorIs(t, err, policy.ErrDenied)
+	v, ok = policy.ExtractViolation(err)
+	require.True(t, ok)
+	require.Equal(t, apierror.ErrPolFrozen, v.Code)
+
+	_, err = d.FreezeKeyPolicy(ctx, grandchild.APIKeyID, childPrincipal, "frozen actor freeze")
+	require.ErrorIs(t, err, policy.ErrDenied)
+	v, ok = policy.ExtractViolation(err)
+	require.True(t, ok)
+	require.Equal(t, apierror.ErrPolFrozen, v.Code)
+
+	// Master can lift its own freeze.
+	_, err = d.UnfreezeKeyPolicy(ctx, child.APIKeyID, master)
+	require.NoError(t, err)
+
+	// Child freezes grandchild; root (strict ancestor of freezer) has authority to unfreeze.
+	_, err = d.FreezeKeyPolicy(ctx, grandchild.APIKeyID, childPrincipal, "child freeze")
+	require.NoError(t, err)
+	state, err := d.UnfreezeKeyPolicy(ctx, grandchild.APIKeyID, rootPrincipal)
+	require.NoError(t, err)
+	require.False(t, state.Frozen)
+}
+
+func TestPolicyExpiredApprovalDenialPostgres(t *testing.T) {
+	d, key := policyTestStore(t)
+	ctx := context.Background()
+	master := policy.Principal{Master: true}
+
+	_, err := d.PutKeyPolicy(ctx, model.KeyPolicy{
+		APIKeyID: key,
+		Rules: []model.SpendingRule{{
+			Currency:           "USD",
+			Precision:          100,
+			ApprovalAbove:      "10",
+			ApprovalTTLSeconds: policyIntPtr(60),
+		}},
+	})
+	require.NoError(t, err)
+
+	adm, err := d.AdmitPolicy(ctx, key, "expiring-approval", []model.PolicyLeg{policyTestLeg(key+"exp", "20")})
+	require.NoError(t, err)
+	require.Equal(t, "pending", adm.Decision)
+	require.NotNil(t, adm.ExpiresAt)
+
+	// Backdate expires_at into the past to simulate TTL expiration deterministically.
+	_, err = d.Conn.ExecContext(ctx, `UPDATE ledgerforge.policy_admissions SET expires_at = now() - interval '5 seconds' WHERE admission_id = $1`, adm.ID)
+	require.NoError(t, err)
+
+	// Approving an expired request is denied with POL_DENIED.
+	_, err = d.DecidePolicyApproval(ctx, adm.ID, master, true)
+	require.ErrorIs(t, err, policy.ErrDenied)
+	v, ok := policy.ExtractViolation(err)
+	require.True(t, ok)
+	require.Equal(t, apierror.ErrPolDenied, v.Code)
+
+	// Rejecting an expired request is still allowed.
+	decided, err := d.DecidePolicyApproval(ctx, adm.ID, master, false)
+	require.NoError(t, err)
+	require.Equal(t, "rejected", decided.Decision)
+}
+
+func TestPolicyBulkMultiLegVelocityEnforcementPostgres(t *testing.T) {
+	d, key := policyTestStore(t)
+	ctx := context.Background()
+
+	_, err := d.PutKeyPolicy(ctx, model.KeyPolicy{
+		APIKeyID: key,
+		Rules: []model.SpendingRule{{
+			Currency:       "USD",
+			Precision:      100,
+			DailyLimit:     "1000",
+			MaxTxnsPerHour: policyIntPtr(2),
+			MaxTxnsPerDay:  policyIntPtr(4),
+		}},
+	})
+	require.NoError(t, err)
+
+	threeLegs := []model.PolicyLeg{
+		policyTestLeg(key+"bulk1", "5"),
+		policyTestLeg(key+"bulk2", "5"),
+		policyTestLeg(key+"bulk3", "5"),
+	}
+
+	// SimulatePolicy denies 3-leg bulk against MaxTxnsPerHour=2 with requested_count=3.
+	proj, err := d.SimulatePolicy(ctx, key, threeLegs)
+	require.NoError(t, err)
+	require.Equal(t, "denied", proj.Outcome)
+	require.Equal(t, string(apierror.ErrPolVelocityExceeded), proj.Code)
+	require.Equal(t, "hour", proj.Details["window"])
+	require.Equal(t, 3, proj.Details["requested_count"])
+
+	// AdmitPolicy enforces the same velocity check.
+	_, err = d.AdmitPolicy(ctx, key, "bulk-3", threeLegs)
+	require.ErrorIs(t, err, policy.ErrDenied)
+	v, ok := policy.ExtractViolation(err)
+	require.True(t, ok)
+	require.Equal(t, apierror.ErrPolVelocityExceeded, v.Code)
+	require.Equal(t, 3, v.Details["requested_count"])
+
+	// 2-leg bulk succeeds and consumes 2 velocity slots.
+	_, err = d.AdmitPolicy(ctx, key, "bulk-2", threeLegs[:2])
+	require.NoError(t, err)
+
+	capRows, err := d.PolicyCapacity(ctx, key)
+	require.NoError(t, err)
+	require.Len(t, capRows, 1)
+	require.Equal(t, 2, capRows[0].Budgets[0].HourlyTxnCount)
+	require.Equal(t, 2, capRows[0].Budgets[0].DailyTxnCount)
+
+	// Next 1-leg txn is denied because 2+1 > 2.
+	_, err = d.AdmitPolicy(ctx, key, "bulk-next", []model.PolicyLeg{policyTestLeg(key+"bulk4", "5")})
+	require.ErrorIs(t, err, policy.ErrDenied)
+	v, ok = policy.ExtractViolation(err)
+	require.True(t, ok)
+	require.Equal(t, apierror.ErrPolVelocityExceeded, v.Code)
+	require.Equal(t, 1, v.Details["requested_count"])
 }

@@ -151,10 +151,14 @@ func (a Api) Router() *gin.Engine {
 	router.PUT("/policies/:id", a.PutKeyPolicy)
 	router.GET("/policies/:id", a.GetKeyPolicy)
 	router.DELETE("/policies/:id", a.DeleteKeyPolicy)
+	router.POST("/policies/:id/freeze", a.FreezeKeyPolicy)
+	router.POST("/policies/:id/unfreeze", a.UnfreezeKeyPolicy)
 	router.GET("/policies/effective", a.EffectivePolicy)
 	router.GET("/approvals", a.ListPolicyApprovals)
 	router.POST("/approvals/:id/approve", a.ApprovePolicyTransaction)
 	router.POST("/approvals/:id/reject", a.RejectPolicyTransaction)
+
+	a.mountMCP(router)
 
 	return a.router
 }

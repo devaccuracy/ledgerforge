@@ -36,10 +36,42 @@ type policyService interface {
 	ListPolicyApprovals(context.Context) ([]model.PolicyAdmission, error)
 }
 
+func hasScope(scopes []string, resource, action string) bool {
+	if (resource == "policies" || resource == "approvals") && action == "read" {
+		return true
+	}
+	for _, scope := range scopes {
+		parts := strings.Split(scope, ":")
+		if len(parts) == 2 && (parts[0] == resource || parts[0] == "*") && (parts[1] == action || parts[1] == "*") {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) identityContext(ctx context.Context, resource, action string) (context.Context, error) {
+	// Per-request pre-authenticated principal already in ctx (e.g., from HTTP AuthMiddleware).
+	if p := policy.FromContext(ctx); p.Master || p.APIKeyID != "" {
+		if p.Master {
+			return ctx, nil
+		}
+		if !hasScope(p.Scopes, resource, action) {
+			return ctx, fmt.Errorf("MCP identity lacks %s:%s", resource, action)
+		}
+		return ctx, nil
+	}
+
+	// Remote HTTP transport requires an authenticated principal on every request.
+	if s.requireAuth {
+		return ctx, fmt.Errorf("authentication required: missing request principal")
+	}
+
+	// Unbound local stdio mode.
 	if s.apiKey == "" {
 		return ctx, nil
 	}
+
+	// Static stdio API-key fallback.
 	resolver, ok := s.service.(identityService)
 	if !ok {
 		return ctx, fmt.Errorf("API-key identity is unavailable")
@@ -48,14 +80,7 @@ func (s *Server) identityContext(ctx context.Context, resource, action string) (
 	if err != nil || key == nil || !key.IsValid() {
 		return ctx, fmt.Errorf("MCP API-key identity is invalid, expired, or revoked")
 	}
-	allowed := resource == "policies" || resource == "approvals"
-	for _, scope := range key.Scopes {
-		parts := strings.Split(scope, ":")
-		if len(parts) == 2 && (parts[0] == resource || parts[0] == "*") && (parts[1] == action || parts[1] == "*") {
-			allowed = true
-		}
-	}
-	if !allowed {
+	if !hasScope(key.Scopes, resource, action) {
 		return ctx, fmt.Errorf("MCP identity lacks %s:%s", resource, action)
 	}
 	return policy.WithPrincipal(ctx, policy.Principal{APIKeyID: key.APIKeyID, Scopes: key.Scopes}), nil
@@ -77,6 +102,12 @@ func (s *Server) effectivePolicy(ctx context.Context, _ *mcp.CallToolRequest, _ 
 		return nil, err
 	}
 	p := policy.FromContext(ctx)
+	if p.Master && p.APIKeyID == "" {
+		return map[string]any{
+			"master":  true,
+			"message": "master key has no per-key spending policy",
+		}, nil
+	}
 	if p.APIKeyID == "" {
 		return nil, fmt.Errorf("configure --api-key to inspect effective spending policy")
 	}
@@ -106,7 +137,7 @@ func (s *Server) pendingApprovals(ctx context.Context, _ *mcp.CallToolRequest, _
 }
 
 func (s *Server) registerPolicyTools() {
-	if s.apiKey == "" {
+	if s.apiKey == "" && !s.requireAuth {
 		return
 	}
 	read := &mcp.ToolAnnotations{ReadOnlyHint: true}
@@ -150,6 +181,9 @@ func (s *Server) remainingCapacity(ctx context.Context, r *mcp.CallToolRequest, 
 	value, err := s.effectivePolicy(ctx, r, input)
 	if err != nil {
 		return nil, err
+	}
+	if master, ok := value["master"].(bool); ok && master {
+		return value, nil
 	}
 	return map[string]any{"capacity": value["capacity"]}, nil
 }

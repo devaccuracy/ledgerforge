@@ -276,6 +276,39 @@ type Configuration struct {
 	Transaction             TransactionConfig             `json:"transaction"`
 	Reconciliation          ReconciliationConfig          `json:"reconciliation"`
 	Queue                   QueueConfig                   `json:"queue"`
+	MCP                     MCPConfig                     `json:"mcp"`
+}
+
+// MCPConfig configures the optional remote Streamable HTTP MCP transport
+// mounted on the LedgerForge HTTP server. Disabled by default.
+type MCPConfig struct {
+	Enabled     bool   `json:"enabled"      envconfig:"LEDGERFORGE_MCP_ENABLED"`
+	Path        string `json:"path"         envconfig:"LEDGERFORGE_MCP_PATH"`
+	AllowWrites bool   `json:"allow_writes" envconfig:"LEDGERFORGE_MCP_ALLOW_WRITES"`
+}
+
+// NormalizeMCPPath trims, canonicalizes, and validates the configured remote
+// MCP HTTP mount path. Empty values default to "/mcp".
+func NormalizeMCPPath(raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return "/mcp", nil
+	}
+	if strings.ContainsAny(p, " \t\r\n?#") {
+		return "", errors.New("mcp.path must not contain whitespace, query strings, or fragments")
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	p = strings.TrimRight(p, "/")
+	if p == "" {
+		p = "/"
+	}
+	switch strings.ToLower(p) {
+	case "/", "/health", "/metrics":
+		return "", errors.New("mcp.path cannot use reserved path " + p)
+	}
+	return p, nil
 }
 
 // HashChainConfig controls the background hash-chainer that seals transaction
@@ -348,6 +381,14 @@ func (cnf *Configuration) validateAndAddDefaults() error {
 
 	cnf.setDefaultValues()
 	cnf.trimWhitespace()
+	normalizedMCPPath, err := NormalizeMCPPath(cnf.MCP.Path)
+	if err != nil {
+		if cnf.MCP.Enabled {
+			return err
+		}
+		normalizedMCPPath = "/mcp"
+	}
+	cnf.MCP.Path = normalizedMCPPath
 	cnf.setupRateLimiting()
 
 	if !cnf.Server.Secure {
@@ -395,6 +436,9 @@ func (cnf *Configuration) setDefaultValues() {
 
 	if cnf.Server.MaxUploadSizeMB <= 0 {
 		cnf.Server.MaxUploadSizeMB = DEFAULT_MAX_UPLOAD_SIZE_MB
+	}
+	if normalized, err := NormalizeMCPPath(cnf.MCP.Path); err == nil {
+		cnf.MCP.Path = normalized
 	}
 
 	if cnf.Server.MaxRequestBodySizeMB <= 0 {

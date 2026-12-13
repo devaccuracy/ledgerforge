@@ -26,6 +26,7 @@ import (
 	"github.com/devaccuracy/ledgerforge/database"
 	"github.com/devaccuracy/ledgerforge/internal/apierror"
 	redlock "github.com/devaccuracy/ledgerforge/internal/lock"
+	"github.com/devaccuracy/ledgerforge/internal/policy"
 	"github.com/devaccuracy/ledgerforge/internal/tokenization"
 	"github.com/gin-gonic/gin"
 	"github.com/sirupsen/logrus"
@@ -144,6 +145,12 @@ func clientErrorMessage(err error, code apierror.ErrorCode) string {
 	if errors.As(err, &apiErrPtr) && apiErrPtr != nil {
 		return apiErrPtr.Message
 	}
+	if v, ok := policy.ExtractViolation(err); ok {
+		if v.Message != "" {
+			return v.Message
+		}
+		return v.Error()
+	}
 	// Only exact, field-specific validation text is safe to preserve.
 	if code == apierror.ErrTxnInvalidAmount && err != nil {
 		switch err.Error() {
@@ -178,6 +185,20 @@ func clientErrorMessage(err error, code apierror.ErrorCode) string {
 		apierror.ErrMetaInvalidEntityID:      "invalid entity ID",
 		apierror.ErrQueueBackpressure:        "queue is busy; retry the request",
 		apierror.ErrGenRateLimited:           "too many requests; retry later",
+		apierror.ErrPolDenied:                policy.ErrDenied.Error(),
+		apierror.ErrPolMaxTxnExceeded:        "transaction exceeds per-transaction spending limit",
+		apierror.ErrPolDailyLimitExceeded:    "transaction exceeds daily spending limit",
+		apierror.ErrPolHourlyLimitExceeded:   "transaction exceeds hourly spending limit",
+		apierror.ErrPolLifetimeLimitExceeded: "transaction exceeds lifetime spending limit",
+		apierror.ErrPolVelocityExceeded:      "transaction exceeds policy velocity limit",
+		apierror.ErrPolCurrencyNotAllowed:    "currency is not allowed by spending policy",
+		apierror.ErrPolBalanceNotAllowed:     "balance or ledger is not allowed by spending policy",
+		apierror.ErrPolApprovalRequired:      policy.ErrApprovalRequired.Error(),
+		apierror.ErrPolSelfApprovalDenied:    "self-approval is not permitted",
+		apierror.ErrPolIdentityConflict:      policy.ErrIdentityConflict.Error(),
+		apierror.ErrPolFrozen:                "API key spending policy is frozen",
+		apierror.ErrPolValidation:            "policy validation failed",
+		apierror.ErrPolNotFound:              "policy not found",
 	}
 	if msg, ok := messages[code]; ok {
 		return msg
@@ -206,8 +227,13 @@ func respondError(c *gin.Context, err error, opts ...respondOpt) {
 	}
 	var details interface{}
 	var typed apierror.APIError
+	var typedPtr *apierror.APIError
 	if errors.As(err, &typed) {
 		details = typed.Details
+	} else if errors.As(err, &typedPtr) && typedPtr != nil {
+		details = typedPtr.Details
+	} else if v, ok := policy.ExtractViolation(err); ok && len(v.Details) > 0 {
+		details = v.Details
 	}
 	writeError(c, code, msg, details, o)
 }
@@ -248,6 +274,12 @@ func classifySentinel(err error) (apierror.ErrorCode, bool) {
 		return apierror.ErrMetaEntityNotFound, true
 	case errors.Is(err, ledgerforge.ErrQueueBackpressure):
 		return apierror.ErrQueueBackpressure, true
+	case errors.Is(err, policy.ErrApprovalRequired):
+		return apierror.ErrPolApprovalRequired, true
+	case errors.Is(err, policy.ErrIdentityConflict):
+		return apierror.ErrPolIdentityConflict, true
+	case errors.Is(err, policy.ErrDenied):
+		return apierror.ErrPolDenied, true
 	case errors.Is(err, sql.ErrNoRows):
 		return apierror.ErrGenNotFound, true
 	}
@@ -340,6 +372,18 @@ func resolveErrorCode(err error) (apierror.ErrorCode, bool) {
 	var apiErrPtr *apierror.APIError
 	if errors.As(err, &apiErrPtr) && apiErrPtr != nil {
 		return apierror.Normalize(apiErrPtr.Code), true
+	}
+	if v, ok := policy.ExtractViolation(err); ok {
+		if v.Code != "" {
+			return apierror.Normalize(v.Code), true
+		}
+		if errors.Is(err, policy.ErrApprovalRequired) {
+			return apierror.ErrPolApprovalRequired, true
+		}
+		if errors.Is(err, policy.ErrIdentityConflict) {
+			return apierror.ErrPolIdentityConflict, true
+		}
+		return apierror.ErrPolDenied, true
 	}
 	if code, ok := classifySentinel(err); ok {
 		return code, true

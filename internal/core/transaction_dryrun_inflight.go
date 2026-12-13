@@ -18,9 +18,12 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 
+	"github.com/devaccuracy/ledgerforge/internal/apierror"
+	"github.com/devaccuracy/ledgerforge/internal/policy"
 	"github.com/devaccuracy/ledgerforge/model"
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -144,6 +147,38 @@ func (l *LedgerForge) PreviewInflightAction(ctx context.Context, txID, action st
 			preview.Rejection = previewRejection(legErrors[0])
 		} else {
 			preview.Rejection = previewRejection(fmt.Errorf("error occurred during processing: %v", legErrors))
+		}
+	}
+
+	if action == InflightActionCommit {
+		var approvalErr error
+		if err := l.checkPolicyCommit(ctx, txID); errors.Is(err, policy.ErrApprovalRequired) {
+			approvalErr = err
+		} else {
+			for _, legErr := range legErrors {
+				if errors.Is(legErr, policy.ErrApprovalRequired) {
+					approvalErr = legErr
+					break
+				}
+			}
+		}
+		if approvalErr != nil {
+			msg := policy.ErrApprovalRequired.Error()
+			if v, ok := policy.ExtractViolation(approvalErr); ok && v.Message != "" {
+				msg = v.Message
+			}
+			preview.WouldApply = false
+			preview.Rejection = &model.PreviewRejection{
+				Code:    string(apierror.ErrPolApprovalRequired),
+				Reason:  "approval required",
+				Message: msg,
+			}
+			preview.Policy = &model.PolicyProjection{
+				Evaluated: true,
+				Outcome:   "denied",
+				Code:      string(apierror.ErrPolApprovalRequired),
+				Reason:    msg,
+			}
 		}
 	}
 

@@ -242,4 +242,59 @@ func TestVerifyChain(t *testing.T) {
 		assert.False(t, res.Verified)
 		assert.Contains(t, res.Reason, "non-contiguous")
 	})
+
+	t.Run("mixed v1 through v4 with KYA provenance verifies", func(t *testing.T) {
+		mixedRows := []struct {
+			version int
+			row     model.ChainRow
+		}{
+			{1, rows[0]},
+			{2, rows[1]},
+			{3, rows[2]},
+			{model.CurrentChainVersion, model.ChainRow{
+				TransactionID:     "t4",
+				Source:            "d",
+				Destination:       "e",
+				Amount:            "40",
+				PreciseAmount:     "4000",
+				Currency:          "USD",
+				Status:            "APPLIED",
+				Reference:         "r4",
+				CreatedAt:         at,
+				ExecutionControls: `{"economic_version":1,"provenance":{"initiator_key_id":"key_agent_1","policy_admission_id":"adm_1","policy_version":2,"task_id":"task_1"}}`,
+			}},
+		}
+		mixedHead := genesis
+		var mixedChain []model.ChainedTransaction
+		for i, item := range mixedRows {
+			h, err := model.ComputeChainHashVersion(item.version, mixedHead, item.row)
+			require.NoError(t, err)
+			mixedChain = append(mixedChain, model.ChainedTransaction{
+				CanonicalVersion: item.version,
+				Row:              item.row,
+				ChainSeq:         int64(i + 1),
+				ChainPrevHash:    mixedHead,
+				ChainHash:        h,
+			})
+			mixedHead = h
+		}
+		ds := new(mocks.MockDataSource)
+		ds.On("GetChainState", mock.Anything).Return(
+			&model.ChainState{ChainKey: "global", GenesisHash: genesis, HeadHash: mixedHead, LastSeq: int64(len(mixedChain))}, nil)
+		ds.On("GetChainedTransactionsAfter", mock.Anything, int64(0), mock.Anything).Return(mixedChain, nil)
+		ds.On("GetChainedTransactionsAfter", mock.Anything, int64(len(mixedChain)), mock.Anything).
+			Return([]model.ChainedTransaction{}, nil)
+		engine := &LedgerForge{datasource: ds}
+
+		state, err := engine.GetChainState(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, mixedHead, state.HeadHash)
+		assert.Equal(t, int64(4), state.LastSeq)
+
+		res, err := engine.VerifyChain(context.Background(), nil)
+		require.NoError(t, err)
+		assert.True(t, res.Verified)
+		assert.Equal(t, int64(4), res.LastSeq)
+		assert.Equal(t, mixedHead, res.HeadHash)
+	})
 }

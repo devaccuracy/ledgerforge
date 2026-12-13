@@ -6,6 +6,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/devaccuracy/ledgerforge"
+	"github.com/devaccuracy/ledgerforge/internal/policy"
 	"github.com/devaccuracy/ledgerforge/model"
 )
 
@@ -50,6 +52,7 @@ type Options struct {
 	Version     string
 	AllowWrites bool
 	APIKey      string
+	RequireAuth bool
 }
 
 // Server owns the MCP protocol server and the LedgerForge service it exposes.
@@ -57,6 +60,8 @@ type Server struct {
 	service     Service
 	apiKey      string
 	allowWrites bool
+	requireAuth bool
+	verifySem   chan struct{}
 	protocol    *mcp.Server
 }
 
@@ -77,6 +82,8 @@ func New(service Service, options Options) *Server {
 		service:     service,
 		apiKey:      options.APIKey,
 		allowWrites: options.AllowWrites,
+		requireAuth: options.RequireAuth,
+		verifySem:   make(chan struct{}, 1),
 		protocol: mcp.NewServer(&mcp.Implementation{
 			Name:    "ledgerforge-mcp",
 			Title:   "LedgerForge MCP",
@@ -84,6 +91,7 @@ func New(service Service, options Options) *Server {
 		}, &mcp.ServerOptions{Instructions: serverInstructions(options.AllowWrites)}),
 	}
 	s.registerReadTools()
+	s.registerExtraReadTools()
 	s.registerResources()
 	s.registerPrompts()
 	if s.allowWrites {
@@ -180,6 +188,9 @@ type queueTransactionInput struct {
 	ScheduledFor       *time.Time           `json:"scheduled_for,omitempty" jsonschema:"optional RFC3339 future processing time"`
 	InflightExpiryDate *time.Time           `json:"inflight_expiry_date,omitempty" jsonschema:"optional RFC3339 inflight expiration"`
 	InflightCommitDate *time.Time           `json:"inflight_commit_date,omitempty" jsonschema:"optional RFC3339 scheduled inflight commit"`
+	Rationale          string               `json:"rationale,omitempty" jsonschema:"optional human-readable reason for this transaction, recorded for policy approval and audit provenance"`
+	TaskID             string               `json:"task_id,omitempty" jsonschema:"optional agent task identifier linking this transaction to a workflow or ticket"`
+	TraceID            string               `json:"trace_id,omitempty" jsonschema:"optional distributed trace identifier for audit correlation"`
 	Confirm            bool                 `json:"confirm" jsonschema:"must be true after an authorized human has approved this write"`
 }
 
@@ -210,12 +221,18 @@ type transferFundsInput struct {
 	EffectiveDate        *time.Time     `json:"effective_date,omitempty" jsonschema:"optional RFC3339 effective date"`
 	ScheduledFor         *time.Time     `json:"scheduled_for,omitempty" jsonschema:"optional RFC3339 future processing time"`
 	Metadata             map[string]any `json:"metadata,omitempty" jsonschema:"optional transfer metadata"`
+	Rationale            string         `json:"rationale,omitempty" jsonschema:"optional human-readable reason for this transfer, recorded for policy approval and audit provenance"`
+	TaskID               string         `json:"task_id,omitempty" jsonschema:"optional agent task identifier linking this transfer to a workflow or ticket"`
+	TraceID              string         `json:"trace_id,omitempty" jsonschema:"optional distributed trace identifier for audit correlation"`
 	Confirm              bool           `json:"confirm" jsonschema:"must be true after an authorized human has approved this financial state change"`
 }
 
 type refundTransactionInput struct {
 	TransactionID      string `json:"transaction_id" jsonschema:"applied transaction ID to refund"`
 	ProcessImmediately bool   `json:"process_immediately,omitempty" jsonschema:"record the refund synchronously instead of queueing"`
+	Rationale          string `json:"rationale,omitempty" jsonschema:"optional human-readable reason for this refund, recorded for policy approval and audit provenance"`
+	TaskID             string `json:"task_id,omitempty" jsonschema:"optional agent task identifier linking this refund to a workflow or ticket"`
+	TraceID            string `json:"trace_id,omitempty" jsonschema:"optional distributed trace identifier for audit correlation"`
 	Confirm            bool   `json:"confirm" jsonschema:"must be true after an authorized human has approved this financial state change"`
 }
 
@@ -225,6 +242,9 @@ type bulkTransferInput struct {
 	Atomic             bool               `json:"atomic,omitempty" jsonschema:"roll back the batch if an individual transfer fails"`
 	RunAsync           bool               `json:"run_async,omitempty" jsonschema:"return after dispatching the batch for asynchronous processing"`
 	ProcessImmediately bool               `json:"process_immediately,omitempty" jsonschema:"process each transfer synchronously"`
+	Rationale          string             `json:"rationale,omitempty" jsonschema:"optional human-readable reason for this batch, recorded for policy approval and audit provenance"`
+	TaskID             string             `json:"task_id,omitempty" jsonschema:"optional agent task identifier linking this batch to a workflow or ticket"`
+	TraceID            string             `json:"trace_id,omitempty" jsonschema:"optional distributed trace identifier for audit correlation"`
 	Confirm            bool               `json:"confirm" jsonschema:"must be true after an authorized human has approved this financial state change"`
 }
 
@@ -273,8 +293,42 @@ func (s *Server) registerWriteTools() {
 func wrap[Input any](handler func(context.Context, *mcp.CallToolRequest, Input) (map[string]any, error)) mcp.ToolHandlerFor[Input, map[string]any] {
 	return func(ctx context.Context, request *mcp.CallToolRequest, input Input) (*mcp.CallToolResult, map[string]any, error) {
 		output, err := handler(ctx, request, input)
-		return nil, output, err
+		if err != nil {
+			if violation, ok := policy.ExtractViolation(err); ok {
+				return nil, nil, errors.New(structuredPolicyErrorJSON(violation))
+			}
+			return nil, nil, err
+		}
+		return nil, output, nil
 	}
+}
+
+func structuredPolicyErrorJSON(v *policy.ViolationError) string {
+	message := v.Message
+	if message == "" {
+		message = v.Error()
+	}
+	payload := map[string]any{
+		"error_code": string(v.Code),
+		"message":    message,
+		"details":    v.Details,
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Sprintf(`{"error_code":%q,"message":%q}`, string(v.Code), message)
+	}
+	return string(encoded)
+}
+
+func withOptionalIntent(ctx context.Context, rationale, taskID, traceID string) context.Context {
+	if strings.TrimSpace(rationale) == "" && strings.TrimSpace(taskID) == "" && strings.TrimSpace(traceID) == "" {
+		return ctx
+	}
+	return policy.WithIntent(ctx, model.PolicyIntent{
+		Rationale: rationale,
+		TaskID:    taskID,
+		TraceID:   traceID,
+	})
 }
 
 func (s *Server) getLedger(_ context.Context, _ *mcp.CallToolRequest, input getLedgerInput) (map[string]any, error) {
@@ -464,6 +518,7 @@ func (s *Server) queueTransaction(ctx context.Context, _ *mcp.CallToolRequest, i
 	}
 
 	auditWrite("ledgerforge_queue_transaction", input.Reference)
+	ctx = withOptionalIntent(ctx, input.Rationale, input.TaskID, input.TraceID)
 	transaction, err := s.service.QueueTransaction(ctx, &model.Transaction{
 		Amount:             input.Amount,
 		PreciseAmount:      preciseAmount,
@@ -530,6 +585,7 @@ func (s *Server) transferFunds(ctx context.Context, _ *mcp.CallToolRequest, inpu
 		return nil, err
 	}
 	auditWrite("ledgerforge_transfer_funds", input.Reference)
+	ctx = withOptionalIntent(ctx, input.Rationale, input.TaskID, input.TraceID)
 	created, err := s.service.QueueTransaction(ctx, transaction)
 	if err != nil {
 		return nil, err
@@ -550,6 +606,7 @@ func (s *Server) refundTransaction(ctx context.Context, _ *mcp.CallToolRequest, 
 		return nil, err
 	}
 	auditWrite("ledgerforge_refund_transaction", input.TransactionID)
+	ctx = withOptionalIntent(ctx, input.Rationale, input.TaskID, input.TraceID)
 	transaction, err := s.service.RefundTransaction(ctx, input.TransactionID, input.ProcessImmediately)
 	if err != nil {
 		return nil, err
@@ -580,6 +637,7 @@ func (s *Server) createBulkTransfers(ctx context.Context, _ *mcp.CallToolRequest
 	}
 
 	auditWrite("ledgerforge_create_bulk_transfers", fmt.Sprintf("%d transfers", len(transactions)))
+	ctx = withOptionalIntent(ctx, input.Rationale, input.TaskID, input.TraceID)
 	result, err := s.service.CreateBulkTransactions(ctx, &model.BulkTransactionRequest{
 		Transactions: transactions,
 		Inflight:     input.Inflight,
@@ -671,7 +729,21 @@ func (s *Server) registerPrompts() {
 	}, s.prepareTransferPrompt)
 }
 
-func (s *Server) readCapabilitiesResource(_ context.Context, request *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+func (s *Server) requireAuthenticatedPrincipal(ctx context.Context) error {
+	if !s.requireAuth {
+		return nil
+	}
+	p := policy.FromContext(ctx)
+	if !p.Master && p.APIKeyID == "" {
+		return fmt.Errorf("authentication required: missing request principal")
+	}
+	return nil
+}
+
+func (s *Server) readCapabilitiesResource(ctx context.Context, request *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+	if err := s.requireAuthenticatedPrincipal(ctx); err != nil {
+		return nil, err
+	}
 	if request.Params.URI != "ledgerforge://capabilities" {
 		return nil, mcp.ResourceNotFoundError(request.Params.URI)
 	}
@@ -684,9 +756,12 @@ func (s *Server) readCapabilitiesResource(_ context.Context, request *mcp.ReadRe
 		"write_mode":            writeMode,
 		"amount_representation": "All high-level financial amounts are base-10 integer minor-unit strings; do not use floating point for accounting decisions.",
 		"recommended_workflows": []string{
+			"Use ledgerforge_preview_transfer, ledgerforge_preview_refund, or ledgerforge_preview_bulk_transfers to dry-run balance and spending-policy effects before submitting writes.",
+			"Use ledgerforge_filter_transactions and ledgerforge_filter_balances for structured queries with sorting and bounded pagination.",
+			"Use ledgerforge_get_audit_status to inspect cryptographic hash-chain state and optionally run snapshot verification.",
 			"Use ledgerforge_get_transaction_context to investigate a transfer and its involved balances.",
 			"Use ledgerforge_get_balance_at_time for snapshot or source-transaction audit evidence.",
-			"Use ledgerforge_transfer_funds for standard exact-amount transfers.",
+			"Use ledgerforge_transfer_funds for standard exact-amount transfers, attaching rationale, task_id, and trace_id for policy approval and audit provenance.",
 			"Use ledgerforge_create_bulk_transfers for controlled batches of up to 100 transfers.",
 		},
 		"write_safety": "Write tools are unavailable unless the process starts with --allow-write and every write call includes confirm: true after authorized human approval.",
@@ -729,7 +804,10 @@ func (s *Server) readEntityResource(ctx context.Context, request *mcp.ReadResour
 	}
 }
 
-func (s *Server) investigateBalancePrompt(_ context.Context, request *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+func (s *Server) investigateBalancePrompt(ctx context.Context, request *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	if err := s.requireAuthenticatedPrincipal(ctx); err != nil {
+		return nil, err
+	}
 	balanceID, err := requiredPromptArgument(request, "balance_id")
 	if err != nil {
 		return nil, err
@@ -742,7 +820,10 @@ func (s *Server) investigateBalancePrompt(_ context.Context, request *mcp.GetPro
 4. Report the current, inflight, and queued positions separately. State the evidence and any uncertainty; do not initiate a write.`, balanceID, url.PathEscape(balanceID))), nil
 }
 
-func (s *Server) investigateTransactionPrompt(_ context.Context, request *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+func (s *Server) investigateTransactionPrompt(ctx context.Context, request *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	if err := s.requireAuthenticatedPrincipal(ctx); err != nil {
+		return nil, err
+	}
 	transactionID, err := requiredPromptArgument(request, "transaction_id")
 	if err != nil {
 		return nil, err
@@ -755,7 +836,10 @@ func (s *Server) investigateTransactionPrompt(_ context.Context, request *mcp.Ge
 4. If the transaction is inflight, describe commit and void consequences, but do not perform either without a separate authorized confirmation.`, transactionID)), nil
 }
 
-func (s *Server) prepareTransferPrompt(_ context.Context, request *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+func (s *Server) prepareTransferPrompt(ctx context.Context, request *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+	if err := s.requireAuthenticatedPrincipal(ctx); err != nil {
+		return nil, err
+	}
 	arguments := make(map[string]string, 5)
 	for _, name := range []string{"source_balance_id", "destination_balance_id", "amount_minor", "currency", "reference"} {
 		value, err := requiredPromptArgument(request, name)
@@ -778,9 +862,9 @@ First retrieve both balances and verify currency, available funds, and that the 
 func serverInstructions(allowWrites bool) string {
 	mode := "This process is read-only."
 	if allowWrites {
-		mode = "Write tools are enabled, but every write requires confirm=true after an authorized human approves the final action."
+		mode = "Write tools are enabled, but every write requires confirm=true after an authorized human approves the final action. Include rationale, task_id, and trace_id on write requests when available for policy approval and KYA audit provenance."
 	}
-	return "LedgerForge is a financial system of record. Use exact integer minor-unit strings for financial decisions, never floating-point values. " + mode + " Prefer transaction context and balance-at-time workflows for investigations; preserve transaction references as idempotency keys."
+	return "LedgerForge is a financial system of record. Use exact integer minor-unit strings for financial decisions, never floating-point values. " + mode + " Use preview tools (ledgerforge_preview_transfer, ledgerforge_preview_refund, ledgerforge_preview_bulk_transfers) to dry-run balance and policy projections before writing, structured filter tools for queries, ledgerforge_get_audit_status for hash-chain verification, and transaction context / balance-at-time workflows for investigations; preserve transaction references as idempotency keys."
 }
 
 func promptResult(description, text string) *mcp.GetPromptResult {
@@ -945,8 +1029,8 @@ func transactionFromTransfer(input transferFundsInput) (*model.Transaction, erro
 	if input.SourceBalanceID == input.DestinationBalanceID {
 		return nil, fmt.Errorf("source_balance_id and destination_balance_id must differ")
 	}
-	if input.CurrencyMultiplier <= 0 {
-		return nil, fmt.Errorf("currency_multiplier must be greater than zero")
+	if err := model.ValidatePrecision(input.CurrencyMultiplier); err != nil || input.CurrencyMultiplier < 1 {
+		return nil, fmt.Errorf("currency_multiplier must be a finite positive integer")
 	}
 	amount, err := parsePositivePreciseAmount(input.AmountMinor, "amount_minor")
 	if err != nil {

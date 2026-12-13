@@ -24,17 +24,73 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sirupsen/logrus"
 
 	ledgerforge "github.com/devaccuracy/ledgerforge"
 	model2 "github.com/devaccuracy/ledgerforge/api/model"
 	"github.com/devaccuracy/ledgerforge/internal/apierror"
+	"github.com/devaccuracy/ledgerforge/internal/policy"
 	"github.com/devaccuracy/ledgerforge/model"
 
 	"github.com/gin-gonic/gin"
 	validation "github.com/go-ozzo/ozzo-validation/v4"
 )
+
+const (
+	headerIntentRationale = "X-LedgerForge-Intent-Rationale"
+	headerIntentTaskID    = "X-LedgerForge-Task-Id"
+	headerIntentTraceID   = "X-LedgerForge-Trace-Id"
+	headerIntentHash      = "X-LedgerForge-Intent-Hash"
+
+	maxIntentRationaleBytes = 1024
+	maxIntentIDBytes        = 256
+)
+
+func clampHeaderValue(s string, maxBytes int) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	s = strings.ToValidUTF8(s, "")
+	s = strings.TrimSpace(s)
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.TrimSpace(s[:cut])
+}
+
+func normalizeIntentHash(raw string) string {
+	h := strings.ToLower(clampHeaderValue(raw, maxIntentIDBytes))
+	if !policy.IsValidIntentHash(h) {
+		return ""
+	}
+	return h
+}
+
+// contextWithPolicyIntent extracts optional bounded agent intent headers from
+// the HTTP request and attaches them to the request context for policy
+// admission and provenance sealing.
+func contextWithPolicyIntent(c *gin.Context) context.Context {
+	ctx := c.Request.Context()
+	intent := model.PolicyIntent{
+		Rationale: clampHeaderValue(c.GetHeader(headerIntentRationale), maxIntentRationaleBytes),
+		TaskID:    clampHeaderValue(c.GetHeader(headerIntentTaskID), maxIntentIDBytes),
+		TraceID:   clampHeaderValue(c.GetHeader(headerIntentTraceID), maxIntentIDBytes),
+	}
+	if intent.Rationale == "" && intent.TaskID == "" && intent.TraceID == "" {
+		intent.IntentHash = normalizeIntentHash(c.GetHeader(headerIntentHash))
+		if intent.IntentHash == "" {
+			return ctx
+		}
+	}
+	return policy.WithIntent(ctx, intent)
+}
 
 // transformTransaction prepares a transaction for API response by ensuring
 // that metadata fields are properly represented as first-class fields.
@@ -106,6 +162,10 @@ func resolvePreviewRejectionCode(preview *model.TransactionPreview) {
 		}
 		preview.Rejection.Code = string(code)
 	}
+	if preview.Policy != nil && preview.Policy.Outcome == "denied" && preview.Rejection.Code == preview.Policy.Code && preview.Policy.Reason != "" {
+		preview.Rejection.Message = preview.Policy.Reason
+		return
+	}
 	preview.Rejection.Message = clientErrorMessage(errors.New(rawMessage), apierror.ErrorCode(preview.Rejection.Code))
 	if preview.Rejection.Message != rawMessage {
 		logrus.WithField("error", rawMessage).Debug("preview rejection details suppressed")
@@ -163,16 +223,18 @@ func (a Api) QueueTransaction(c *gin.Context) {
 		return
 	}
 
+	ctx := contextWithPolicyIntent(c)
+
 	// A dry run answers what the transaction would do and stops there, so it
 	// never reaches the queue.
 	if newTransaction.DryRun {
-		preview, err := a.ledgerforge.PreviewTransaction(c.Request.Context(), newTransaction.ToTransaction())
+		preview, err := a.ledgerforge.PreviewTransaction(ctx, newTransaction.ToTransaction())
 		a.respondPreview(c, preview, err)
 		return
 	}
 
 	// Queue the transaction using the LedgerForge service
-	resp, err := a.ledgerforge.QueueTransaction(c.Request.Context(), newTransaction.ToTransaction())
+	resp, err := a.ledgerforge.QueueTransaction(ctx, newTransaction.ToTransaction())
 	if err != nil {
 		logrus.WithError(err).Error("failed to queue transaction")
 		respondError(c, err, withUpgrade(apierror.ErrGenNotFound, apierror.ErrTxnNotFound), withDefault(apierror.ErrTxnValidation))
@@ -246,8 +308,10 @@ func (a Api) RefundTransaction(c *gin.Context) {
 		return
 	}
 
+	ctx := contextWithPolicyIntent(c)
+
 	if req.DryRun {
-		preview, err := a.ledgerforge.PreviewRefund(c.Request.Context(), id)
+		preview, err := a.ledgerforge.PreviewRefund(ctx, id)
 		a.respondPreview(c, preview, err)
 		return
 	}
@@ -258,7 +322,7 @@ func (a Api) RefundTransaction(c *gin.Context) {
 		MetaData:    req.MetaData,
 	}
 
-	transaction, err := a.ledgerforge.ProcessRefundsInBatches(c.Request.Context(), id, refundOptions)
+	transaction, err := a.ledgerforge.ProcessRefundsInBatches(ctx, id, refundOptions)
 	if err != nil {
 		respondError(c, err, withUpgrade(apierror.ErrGenNotFound, apierror.ErrTxnNotFound), withDefault(apierror.ErrGenBadRequest))
 		return
@@ -576,11 +640,12 @@ func (a Api) CreateBulkTransactions(c *gin.Context) {
 	}
 
 	bulkReq := req.ToBulkTransactionRequest()
+	ctx := contextWithPolicyIntent(c)
 
 	// Projected after the per-item validation above, so a dry run is held to
 	// the same input rules as a real batch, but before anything is dispatched.
 	if req.DryRun {
-		preview, err := a.ledgerforge.PreviewBulkTransactions(c.Request.Context(), bulkReq)
+		preview, err := a.ledgerforge.PreviewBulkTransactions(ctx, bulkReq)
 		if err != nil {
 			respondError(c, err,
 				withUpgrade(apierror.ErrGenNotFound, apierror.ErrTxnNotFound),
@@ -593,7 +658,7 @@ func (a Api) CreateBulkTransactions(c *gin.Context) {
 	}
 
 	// Call the service layer method to handle bulk transaction creation
-	result, err := a.ledgerforge.CreateBulkTransactions(c.Request.Context(), bulkReq)
+	result, err := a.ledgerforge.CreateBulkTransactions(ctx, bulkReq)
 	// Handle the response based on the result and error from the service layer
 	if err != nil {
 		// Some failures (e.g. async-bulk semaphore saturation) return a nil
@@ -617,10 +682,17 @@ func (a Api) CreateBulkTransactions(c *gin.Context) {
 		if !ok {
 			code = apierror.ErrGenBadRequest
 		}
+		details := gin.H{"batch_id": result.BatchID}
+		if v, ok := policy.ExtractViolation(err); ok {
+			for k, val := range v.Details {
+				details[k] = val
+			}
+		}
+		msg := clientErrorMessage(err, code)
 		c.JSON(apierror.StatusForCode(code), gin.H{
-			"error":        clientErrorMessage(err, code),
+			"error":        msg,
 			"batch_id":     result.BatchID,
-			"error_detail": apierror.NewErrorResponse(code, clientErrorMessage(err, code), gin.H{"batch_id": result.BatchID}).Error,
+			"error_detail": apierror.NewErrorResponse(code, msg, details).Error,
 		})
 		return
 	}

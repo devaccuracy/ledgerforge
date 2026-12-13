@@ -28,6 +28,16 @@ import (
 	"github.com/hibiken/asynq"
 )
 
+// Policy webhook event names emitted for spending-policy lifecycle transitions.
+const (
+	WebhookEventPolicyApprovalRequired = "policy.approval_required"
+	WebhookEventPolicyApproved         = "policy.approved"
+	WebhookEventPolicyRejected         = "policy.rejected"
+	WebhookEventPolicyDenied           = "policy.denied"
+	WebhookEventPolicyFrozen           = "policy.frozen"
+	WebhookEventPolicyUnfrozen         = "policy.unfrozen"
+)
+
 // NewWebhook represents the structure of a webhook notification.
 // It includes an event type and associated payload data.
 type NewWebhook struct {
