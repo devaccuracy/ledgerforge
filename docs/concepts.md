@@ -127,10 +127,12 @@ Refunds apply only to `APPLIED` transactions. `QUEUED`, `SCHEDULED`,
 prevents concurrent retries from producing multiple reversals. Refunds queue by default;
 request `skip_queue: true` for synchronous execution.
 
-Transaction, refund and inflight APIs support `dry_run: true`. A preview projects
-balance effects without persisting a posting, consuming its reference or
-sending a webhook. It is an observation of current state, not a reservation or
-a guarantee that a later request will succeed under concurrent activity.
+Transaction, refund and inflight APIs support `dry_run: true`. A preview
+evaluates the calling key's effective spending policy (returning `allowed`,
+`approval_required` or `denied` with `POL_*` codes) and projects balance effects
+without persisting a posting, reserving policy capacity, consuming its reference
+or sending a webhook. It is an observation of current state, not a reservation
+or a guarantee that a later request will succeed under concurrent activity.
 
 Policies apply to admitted transfers, including split and bulk legs and
 refunds; a refund is a new admitted operation, not a daily-budget credit. See

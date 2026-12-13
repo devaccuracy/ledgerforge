@@ -17,10 +17,11 @@ limitations under the License.
 # API security and key operations
 
 Enable `server.secure: true` and keep the API behind TLS. Requests authenticate
-with `X-LedgerForge-Key`; the master secret has deployment-wide administrator
-power. Use scoped keys for applications and agents. `/health` is public;
-`/metrics` uses a separate metrics bearer token. Keep infrastructure and worker
-monitoring endpoints private. See [deployment](deployment.md) and the
+with `X-LedgerForge-Key` (and the optional `/mcp` endpoint also accepts
+`Authorization: Bearer <key>`); the master secret has deployment-wide
+administrator power. Use scoped keys for applications and agents. `/health` is
+public; `/metrics` uses a separate metrics bearer token. Keep infrastructure
+and worker monitoring endpoints private. See [deployment](deployment.md) and the
 [private reporting policy](../SECURITY.md).
 
 ## Scoped keys and delegation
@@ -69,6 +70,11 @@ postings or durable admissions accepted beforehand. Review pending activity
 when rotating or responding to compromise. Revocation applies to that key;
 revoke descendant credentials separately when retiring a delegation family.
 
+For immediate incident containment across a delegation tree without destroying
+credentials, freeze the parent key via `POST /policies/:id/freeze`; frozen keys
+and all of their descendants are blocked from new spending and inflight commits
+(`POL_FROZEN`) and cannot unfreeze freezes placed by `master` or an ancestor.
+
 Provision a new scoped key, attach the required policy, deploy it through your
 secret manager, verify its access, then revoke the old key. Keep the overlap
 short and account for budget use across both identities. Delegated keys share
@@ -107,7 +113,9 @@ operator logs, not client responses. Inflight commit/void rejects a non-positive
 `precise_amount` with `TXN_INVALID_AMOUNT` and `precise_amount must be positive`.
 Only exact allowlisted validation messages are preserved from unstructured
 errors; messages containing extra backend text use a generic public message.
-Policy endpoints have their own public error shape; do not assume every endpoint wraps a failure identically.
+Policy and approval endpoints return the same dual error envelope (`error` plus
+structured `error_detail`) with canonical `POL_*` codes and exact minor-unit
+`details`.
 
 Public transaction metadata updates cannot change reserved execution, lineage,
 policy or recovery keys. Execution flags are persisted separately as immutable

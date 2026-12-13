@@ -26,6 +26,26 @@ Everything in this repository is free under [Apache 2.0](LICENSE.md);
 LedgerForge Cloud is the managed service built on it. See
 [Open source and LedgerForge Cloud](README.md#open-source-and-ledgerforge-cloud).
 
+## Shipped in 1.1
+
+- **Remote Streamable HTTP MCP (`/mcp`):** opt-in stateless HTTP MCP mounted on
+  the API server with per-request scoped API-key auth (`X-LedgerForge-Key` and
+  `Authorization: Bearer`) and fail-closed enforcement across tools, resources
+  and prompts.
+- **Policy-aware dry-run & canonical `POL_*` errors:** read-only policy
+  simulation before balance projection on single, split, refund, bulk and
+  inflight previews (HTTP and MCP), plus structured `POL_*` error codes with
+  exact minor-unit details.
+- **Expanded MCP investigation tools:** read-only preview, bounded structured
+  filtering and audit-status tools.
+- **Production agent guardrails & HITL:** directional source/destination
+  allowlists, hourly and lifetime budgets, per-leg velocity caps, reversible
+  subtree freeze kill switch, signed `policy.*` webhooks, agent intent tracking
+  with server-computed `intent_hash`, approver reasons and `approval_ttl_seconds`.
+- **Canonical Chain v4 KYA provenance:** immutable agent authorization
+  provenance sealed into hash-chain commitments and cross-checked during
+  snapshot verification.
+
 ## Shipped in 1.0
 
 - **The exact double-entry core:** integer postings and balances, explicit
@@ -54,8 +74,10 @@ Managed deployments are available by request through
 Planned next, in no particular order.
 
 - **LedgerForge Cloud multi-tenant service with a dashboard (private beta).**
-- **Official client SDKs** for the HTTP API in TypeScript, Python and Go.
-- **More MCP tools and agent-framework integrations.**
+- **OpenAPI 3.1 specification and `llms.txt`** for zero-friction SDK generation
+  and coding-agent integration.
+- **Official client SDKs** for the HTTP API in TypeScript, Python and Go, plus
+  thin agent-framework toolkits.
 - **Crash and restart resilience testing.**
 
 ## Later
