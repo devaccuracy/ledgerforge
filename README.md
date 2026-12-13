@@ -145,9 +145,9 @@ service.
 - **Release binaries:** download `ledgerforge` and `ledgerforge-mcp` for Linux,
   macOS or Windows from [GitHub Releases](https://github.com/devaccuracy/ledgerforge/releases),
   then check the archive against `checksums.txt` (`sha256sum -c checksums.txt --ignore-missing`).
-- **Container image:** `docker pull ghcr.io/devaccuracy/ledgerforge:1.0.0`. The
+- **Container image:** `docker pull ghcr.io/devaccuracy/ledgerforge:1.1.0`. The
   image contains both binaries; the release lists its digest and SBOMs.
-- **From source:** `go install github.com/devaccuracy/ledgerforge/cmd/ledgerforge@v1.0.0`
+- **From source:** `go install github.com/devaccuracy/ledgerforge/cmd/ledgerforge@v1.1.0`
   (Go 1.26.12 or later).
 
 Run `ledgerforge version` to confirm what you installed, then follow the

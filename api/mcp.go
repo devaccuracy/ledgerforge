@@ -48,7 +48,7 @@ func (a Api) mountMCP(router *gin.Engine) {
 		return
 	}
 	server := mcpserver.New(a.ledgerforge, mcpserver.Options{
-		Version:     "1.0.0",
+		Version:     "1.1.0",
 		AllowWrites: conf.MCP.AllowWrites,
 		RequireAuth: true,
 	})

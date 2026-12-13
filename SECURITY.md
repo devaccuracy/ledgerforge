@@ -8,9 +8,10 @@ credentials or sensitive financial data in public issues.
 
 | Version | Security support |
 | --- | --- |
-| 1.0.x | Supported; fixes ship in a new 1.0 patch release. |
+| 1.1.x | Supported; fixes ship in a new 1.1 patch release. |
+| 1.0.x | Security fixes backported while 1.1.x transitions; upgrade to 1.1.x recommended. |
 | `main` | Reports accepted; development builds have no stability commitment. |
-| Prereleases and builds earlier than 1.0.0 | Not supported; upgrade to the latest 1.0.x release. |
+| Prereleases and builds earlier than 1.0.0 | Not supported; upgrade to the latest 1.1.x release. |
 
 When a new minor or major release line ships, this table will name the lines
 that receive fixes.
