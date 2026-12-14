@@ -22,6 +22,15 @@ semantic versions.
 
 ## [Unreleased]
 
+### Added
+
+- OpenAPI 3.1 specification for the HTTP API ([`docs/openapi.yaml`](docs/openapi.yaml))
+  and an [`llms.txt`](docs/llms.txt) reference for coding agents.
+- Reproducible core microbenchmarks (`make bench`) with reference results in
+  [`docs/benchmarks.md`](docs/benchmarks.md).
+- A [threat model](docs/threat-model.md) covering trust boundaries, threats and
+  mitigations.
+
 ## [1.1.0] - 2026-12-13
 
 LedgerForge **1.1.0** brings production-ready remote MCP access, stronger

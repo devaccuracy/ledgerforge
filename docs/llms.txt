@@ -25,7 +25,6 @@ Upstream heritage: Derived from Blnk (https://github.com/blnkfinance/blnk, Apach
 - Verification & Chain v4: https://github.com/devaccuracy/ledgerforge/blob/main/docs/verification.md
 - Security Operations: https://github.com/devaccuracy/ledgerforge/blob/main/docs/security.md
 - Threat Model: https://github.com/devaccuracy/ledgerforge/blob/main/docs/threat-model.md
-- External Audit Scope: https://github.com/devaccuracy/ledgerforge/blob/main/docs/audit-scope.md
 - Benchmarks: https://github.com/devaccuracy/ledgerforge/blob/main/docs/benchmarks.md
 - Deployment Guide: https://github.com/devaccuracy/ledgerforge/blob/main/docs/deployment.md
 - Architecture: https://github.com/devaccuracy/ledgerforge/blob/main/ARCHITECTURE.md

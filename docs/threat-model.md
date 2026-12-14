@@ -137,7 +137,7 @@ scenarios, enforced controls, and explicit residual assumptions. It complements
 
 ## 4. Explicit out-of-scope threats & residual assumptions
 
-LedgerForge states these limits plainly so operators design defense in depth:
+Operators should plan defense in depth around these limits:
 
 1. **Compromised master key or PostgreSQL superuser:** A master key bypasses
    scoped spending policies; a PostgreSQL superuser can rewrite both data and
@@ -154,7 +154,6 @@ LedgerForge states these limits plainly so operators design defense in depth:
 4. **Real-world payment rail settlement:** LedgerForge is a system of record,
    not a bank or payment rail. Hash chains and replay prove internal ledger
    integrity; external reconciliation proves agreement with payment providers.
-5. **External security audit status:** LedgerForge has not yet completed a
-   third-party cryptographic or penetration audit. See
-   [`docs/audit-scope.md`](audit-scope.md) for the prepared external audit
-   package.
+
+Report suspected vulnerabilities privately as described in
+[`SECURITY.md`](../SECURITY.md).

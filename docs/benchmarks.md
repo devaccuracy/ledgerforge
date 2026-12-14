@@ -44,8 +44,8 @@ go test -bench=. -benchmem -count=3 -run=^$ ./tests/benchmarks/...
 ## Reference run (v1.1.0)
 
 Captured on **13 December 2026** with **Go 1.26.12** (`linux/amd64`) on an
-8-vCPU **Intel Xeon Platinum 8581C @ 2.30 GHz** (`Linux 7.0.0-1018-gcp`),
-median of 3 runs (`-count=3`):
+8-vCPU **Intel Xeon Platinum 8581C @ 2.30 GHz** cloud VM, median of 3 runs
+(`-count=3`). Results vary with hardware; run `make bench` on your own.
 
 | Benchmark | What it measures | Median latency | Throughput (single-core equiv.) | Memory / allocs |
 | --- | --- | ---: | ---: | ---: |
@@ -57,16 +57,12 @@ median of 3 runs (`-count=3`):
 | `BenchmarkPolicyComputeIntentHash` | Deterministic SHA-256 agent intent commitment (`policy.ComputeIntentHash`) | **506.1 ns/op** | ~1.98M hashes/s | 352 B · 4 allocs |
 | `BenchmarkIntegrityReplay1000Txns` | Full read-only balance replay over 1,000 applied transactions across 100 balances (`integrity.Check`) | **3.21 ms/op** | ~311k txns/s | 1.87 MB · 75,761 allocs |
 
-### Reading these numbers
+### Scope of these numbers
 
-- **Agent guardrails add microseconds, not milliseconds:** evaluating a 4-level
-  delegation chain and computing an intent hash take under **9 µs** of CPU time
-  combined. In a live HTTP or `/mcp` request, policy latency is dominated by
-  the PostgreSQL transaction that reserves budget capacity under row locks, not
-  policy math.
-- **Cryptographic KYA provenance is cheap to seal and verify:** canonical v4
-  hashing runs at **~73,000 records/sec per core**, and in-memory economic
-  replay checks **~311,000 transactions/sec per core**.
+These benchmarks measure in-process CPU and allocation cost only. They do not
+include network, PostgreSQL or Redis time. In a live HTTP or `/mcp` request,
+policy admission also runs a PostgreSQL transaction that reserves budget
+capacity; measure that end to end with the load tests below.
 
 ## End-to-end PostgreSQL and Redis load testing
 

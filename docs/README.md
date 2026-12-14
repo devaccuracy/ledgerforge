@@ -45,10 +45,8 @@ the [quickstart](../examples/quickstart/README.md), then read
   chains, checkpoints and external audit anchoring.
 - [Security operations](security.md): scoped keys, delegation, revocation,
   rotation and input handling.
-- [Threat model](threat-model.md): protected assets, trust boundaries, attack
-  mitigations and explicit residual assumptions.
-- [External audit scope](audit-scope.md): priority files, invariants and
-  verification commands for independent third-party security review.
+- [Threat model](threat-model.md): protected assets, trust boundaries, threats,
+  mitigations and residual assumptions.
 - [Benchmarks](benchmarks.md): reproducible microbenchmarks (`make bench`) and
   end-to-end PostgreSQL/Redis load testing.
 

@@ -46,13 +46,6 @@ LedgerForge Cloud is the managed service built on it. See
   provenance sealed into hash-chain commitments and cross-checked during
   snapshot verification.
 
-- **OpenAPI 3.1 specification and `llms.txt`:** machine-readable HTTP contract
-  ([`docs/openapi.yaml`](docs/openapi.yaml)) and concise agent reference
-  ([`docs/llms.txt`](docs/llms.txt)), plus reproducible core benchmarks
-  ([`docs/benchmarks.md`](docs/benchmarks.md)), formal threat model
-  ([`docs/threat-model.md`](docs/threat-model.md)) and external audit scope
-  ([`docs/audit-scope.md`](docs/audit-scope.md)).
-
 ## Shipped in 1.0
 
 - **The exact double-entry core:** integer postings and balances, explicit
@@ -83,9 +76,6 @@ Planned next, in no particular order.
 - **LedgerForge Cloud multi-tenant service with a dashboard (private beta).**
 - **Official client SDKs** for the HTTP API in TypeScript, Python and Go, plus
   thin agent-framework toolkits.
-- **Independent third-party security audit** of the spending-policy engine,
-  delegation hierarchy, `/mcp` auth boundary and Chain v4 KYA provenance
-  ([prepared scope](docs/audit-scope.md)).
 - **Crash and restart resilience testing.**
 
 ## Later

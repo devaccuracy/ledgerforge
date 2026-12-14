@@ -221,8 +221,8 @@ The [documentation index](docs/README.md) lists every guide. Start with:
 - [Verification](docs/verification.md): accounting replay and external audit anchoring
 - [Agent safety](docs/agent-safety.md): spending policies and independent approval
 - [Security operations](docs/security.md): API keys, delegation and rotation
-- [Threat model](docs/threat-model.md) and [External audit scope](docs/audit-scope.md): trust boundaries, attack scenarios and independent review harness
-- [Benchmarks](docs/benchmarks.md): reproducible microbenchmarks and k6 load-test methodology
+- [Threat model](docs/threat-model.md): trust boundaries, threats and mitigations
+- [Benchmarks](docs/benchmarks.md): reproducible microbenchmarks and load testing
 - [MCP server](docs/mcp.md): connect AI agents to the ledger
 - [OpenAPI 3.1](docs/openapi.yaml) and [`llms.txt`](docs/llms.txt): machine-readable API contract and agent reference
 - [Architecture](ARCHITECTURE.md): package layout and trust boundaries
