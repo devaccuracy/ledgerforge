@@ -74,8 +74,6 @@ Managed deployments are available by request through
 Planned next, in no particular order.
 
 - **LedgerForge Cloud multi-tenant service with a dashboard (private beta).**
-- **OpenAPI 3.1 specification and `llms.txt`** for zero-friction SDK generation
-  and coding-agent integration.
 - **Official client SDKs** for the HTTP API in TypeScript, Python and Go, plus
   thin agent-framework toolkits.
 - **Crash and restart resilience testing.**

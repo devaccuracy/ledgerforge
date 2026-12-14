@@ -45,6 +45,10 @@ the [quickstart](../examples/quickstart/README.md), then read
   chains, checkpoints and external audit anchoring.
 - [Security operations](security.md): scoped keys, delegation, revocation,
   rotation and input handling.
+- [Threat model](threat-model.md): protected assets, trust boundaries, threats,
+  mitigations and residual assumptions.
+- [Benchmarks](benchmarks.md): reproducible microbenchmarks (`make bench`) and
+  end-to-end PostgreSQL/Redis load testing.
 
 ## Put AI agents on the ledger
 
@@ -53,6 +57,8 @@ the [quickstart](../examples/quickstart/README.md), then read
   holds with TTLs, policy webhooks and the threat model.
 - [MCP server](mcp.md): enable remote Streamable HTTP `/mcp` or run local
   `ledgerforge-mcp`, bind API keys and use preview, filter and audit tools.
+- [OpenAPI 3.1 specification](openapi.yaml) and [`llms.txt`](llms.txt):
+  machine-readable HTTP API schema and concise agent integration index.
 
 ## Examples
 

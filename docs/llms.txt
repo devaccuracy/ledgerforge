@@ -1,0 +1,48 @@
+# LedgerForge
+
+> Open-source double-entry ledger for fintech products and autonomous AI agents (Apache 2.0). Exact integer accounting, server-enforced per-API-key spending policies, human-in-the-loop approval holds, canonical Chain v4 Know-Your-Agent (KYA) provenance, and remote/local MCP support.
+
+Repository: https://github.com/devaccuracy/ledgerforge
+Website: https://ledgerforge.io
+Release: v1.1.0 (Go 1.26.12+, PostgreSQL, Redis)
+Upstream heritage: Derived from Blnk (https://github.com/blnkfinance/blnk, Apache 2.0); see NOTICE.md.
+
+## Core capabilities
+- Exact integer double-entry ledger (`precise_amount` + explicit integer `precision`; no float drift).
+- Durable inflight holds, partial commits, voids, linked refunds, deterministic splits, bulk batches, scheduled transfers, reconciliation, and lineage.
+- Server-enforced AI-agent spending policies per API key: currency/precision allowlists, directional source/destination allowlists, `max_transaction`, `hourly_limit`, `daily_limit`, `lifetime_limit`, `max_txns_per_hour`, `max_txns_per_day`, `approval_above`, `approval_ttl_seconds`, and reversible subtree freeze (`POST /policies/:id/freeze` & `/unfreeze`).
+- Immutable key delegation trees: child keys inherit narrowed policies and share ancestor budgets; initiating keys and their delegation family cannot self-approve holds.
+- Policy-aware dry-run previews (`dry_run: true` and MCP preview tools) with canonical `POL_*` error codes.
+- Verifiable ledger: read-only `ledgerforge verify` replay + canonical Chain v4 KYA hash chain + `ledgerforge audit export` / `audit verify --anchor`.
+- MCP connectivity: stateless remote Streamable HTTP MCP at `/mcp` (`X-LedgerForge-Key` or `Authorization: Bearer`) and local stdio binary `ledgerforge-mcp`.
+
+## Key documentation
+- README: https://github.com/devaccuracy/ledgerforge/blob/main/README.md
+- OpenAPI 3.1 Spec: https://github.com/devaccuracy/ledgerforge/blob/main/docs/openapi.yaml
+- Concepts: https://github.com/devaccuracy/ledgerforge/blob/main/docs/concepts.md
+- Agent Safety & Policies: https://github.com/devaccuracy/ledgerforge/blob/main/docs/agent-safety.md
+- MCP Server Guide: https://github.com/devaccuracy/ledgerforge/blob/main/docs/mcp.md
+- Verification & Chain v4: https://github.com/devaccuracy/ledgerforge/blob/main/docs/verification.md
+- Security Operations: https://github.com/devaccuracy/ledgerforge/blob/main/docs/security.md
+- Threat Model: https://github.com/devaccuracy/ledgerforge/blob/main/docs/threat-model.md
+- Benchmarks: https://github.com/devaccuracy/ledgerforge/blob/main/docs/benchmarks.md
+- Deployment Guide: https://github.com/devaccuracy/ledgerforge/blob/main/docs/deployment.md
+- Architecture: https://github.com/devaccuracy/ledgerforge/blob/main/ARCHITECTURE.md
+
+## Authentication & headers
+- HTTP API: `X-LedgerForge-Key: <api-key>`
+- Remote MCP (`/mcp`): `X-LedgerForge-Key: <api-key>` or `Authorization: Bearer <api-key>`
+- Public health: `GET /health`
+- Metrics: `GET /metrics` with dedicated bearer token
+
+## Key API endpoints
+- Ledgers: `POST /ledgers`, `GET /ledgers`, `GET /ledgers/:id`, `PUT /ledgers/:id`, `POST /ledgers/filter`
+- Balances: `POST /balances`, `GET /balances`, `GET /balances/:id`, `GET /balances/:id/at`, `GET /balances/:id/lineage`, `POST /balances/filter`
+- Transactions: `POST /transactions`, `POST /transactions/bulk`, `GET /transactions`, `GET /transactions/:id`, `GET /transactions/reference/:reference`, `PUT /transactions/inflight/:txID`, `POST /refund-transaction/:id`, `POST /transactions/filter`
+- API Keys: `POST /api-keys`, `GET /api-keys`, `DELETE /api-keys/:id`
+- Spending Policies: `PUT /policies/:id`, `GET /policies/:id`, `DELETE /policies/:id`, `POST /policies/:id/freeze`, `POST /policies/:id/unfreeze`, `GET /policies/effective`
+- Approvals: `GET /approvals`, `POST /approvals/:id/approve`, `POST /approvals/:id/reject`
+- Remote MCP: `POST /mcp` (Streamable HTTP)
+
+## Canonical policy error codes (`error_detail.code`)
+- `POL_DENIED`, `POL_FROZEN`, `POL_MAX_TXN_EXCEEDED`, `POL_HOURLY_LIMIT_EXCEEDED`, `POL_DAILY_LIMIT_EXCEEDED`, `POL_LIFETIME_LIMIT_EXCEEDED`, `POL_VELOCITY_EXCEEDED`, `POL_CURRENCY_NOT_ALLOWED`, `POL_BALANCE_NOT_ALLOWED`, `POL_APPROVAL_REQUIRED`, `POL_SELF_APPROVAL_DENIED`, `POL_IDENTITY_CONFLICT`, `POL_VALIDATION_ERROR`, `POL_NOT_FOUND`
