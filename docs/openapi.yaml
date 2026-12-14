@@ -1,0 +1,658 @@
+openapi: 3.1.0
+info:
+  title: LedgerForge HTTP API
+  version: 1.1.0
+  summary: Open-source double-entry ledger with server-enforced AI-agent spending controls and Chain v4 KYA provenance.
+  description: |
+    LedgerForge is an Apache 2.0 double-entry ledger built for fintech products and
+    autonomous AI agents. All monetary amounts use exact integer minor units (`precise_amount`
+    with explicit integer `precision`). Scoped API keys enforce per-key and inherited spending
+    policies, directional allowlists, multi-window budgets, velocity caps, approval holds,
+    and subtree freeze kill switches on every request.
+  license:
+    name: Apache 2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0.html
+  contact:
+    name: LedgerForge Security & Support
+    url: https://ledgerforge.io
+    email: support@ledgerforge.io
+
+servers:
+  - url: http://127.0.0.1:5001
+    description: Local development instance
+
+security:
+  - LedgerForgeKey: []
+
+tags:
+  - name: System
+    description: Health and operational endpoints
+  - name: Ledgers
+    description: Logical ledger containers
+  - name: Balances
+    description: Double-entry balances, historical snapshots, and lineage
+  - name: Transactions
+    description: Transfers, splits, inflight holds, refunds, bulk batches, and dry-run previews
+  - name: Policies
+    description: Per-API-key spending policies, effective budgets, and subtree kill switch
+  - name: Approvals
+    description: Independent human-in-the-loop approval holds
+  - name: API Keys
+    description: Owner-bound scoped API keys and constrained delegation
+  - name: MCP
+    description: Remote Streamable HTTP Model Context Protocol endpoint
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Health check
+      security: []
+      responses:
+        '200':
+          description: Service is healthy
+
+  /ledgers:
+    post:
+      tags: [Ledgers]
+      summary: Create a ledger
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                meta_data: { type: object, additionalProperties: true }
+      responses:
+        '201':
+          description: Ledger created
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+    get:
+      tags: [Ledgers]
+      summary: List ledgers
+      responses:
+        '200':
+          description: Array of ledgers
+
+  /ledgers/{id}:
+    parameters:
+      - $ref: '#/components/parameters/EntityID'
+    get:
+      tags: [Ledgers]
+      summary: Get ledger by ID
+      responses:
+        '200': { description: Ledger details }
+        '404': { $ref: '#/components/responses/ErrorResponse' }
+    put:
+      tags: [Ledgers]
+      summary: Update ledger
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+      responses:
+        '200': { description: Ledger updated }
+
+  /ledgers/filter:
+    post:
+      tags: [Ledgers]
+      summary: Filter ledgers with structured predicates
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FilterRequest' }
+      responses:
+        '200': { description: Filtered ledgers }
+
+  /balances:
+    post:
+      tags: [Balances]
+      summary: Create a balance
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ledger_id, currency]
+              properties:
+                ledger_id: { type: string }
+                currency: { type: string, example: USD }
+                identity_id: { type: string }
+                meta_data: { type: object, additionalProperties: true }
+      responses:
+        '201': { description: Balance created }
+        '400': { $ref: '#/components/responses/ErrorResponse' }
+    get:
+      tags: [Balances]
+      summary: List balances
+      responses:
+        '200': { description: Array of balances }
+
+  /balances/{id}:
+    parameters:
+      - $ref: '#/components/parameters/EntityID'
+    get:
+      tags: [Balances]
+      summary: Get balance by ID
+      responses:
+        '200': { description: Balance details }
+        '404': { $ref: '#/components/responses/ErrorResponse' }
+
+  /balances/{id}/at:
+    parameters:
+      - $ref: '#/components/parameters/EntityID'
+      - name: timestamp
+        in: query
+        required: true
+        schema: { type: string, format: date-time }
+    get:
+      tags: [Balances]
+      summary: Get historical balance at a UTC timestamp
+      responses:
+        '200': { description: Historical balance }
+
+  /balances/{id}/lineage:
+    parameters:
+      - $ref: '#/components/parameters/EntityID'
+    get:
+      tags: [Balances]
+      summary: Get balance lineage
+      responses:
+        '200': { description: Lineage records }
+
+  /balances/filter:
+    post:
+      tags: [Balances]
+      summary: Filter balances
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FilterRequest' }
+      responses:
+        '200': { description: Filtered balances }
+
+  /transactions:
+    post:
+      tags: [Transactions]
+      summary: Record, queue, or dry-run a transaction
+      description: |
+        Records a double-entry transfer synchronously (`skip_queue: true`), queues it for
+        worker processing, or simulates policy admission and balance impact (`dry_run: true`).
+        Optional agent intent headers attach structured KYA provenance committed into Chain v4.
+      parameters:
+        - $ref: '#/components/parameters/IntentRationale'
+        - $ref: '#/components/parameters/IntentTaskID'
+        - $ref: '#/components/parameters/IntentTraceID'
+        - $ref: '#/components/parameters/IntentHash'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TransactionRequest' }
+      responses:
+        '201':
+          description: Transaction recorded, queued, or held for approval
+        '200':
+          description: "Dry-run projection (`dry_run: true`) including `policy` outcome"
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          description: Policy denied (`POL_*`) or insufficient scope
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: Duplicate reference (`TXN_DUPLICATE_REFERENCE`)
+    get:
+      tags: [Transactions]
+      summary: List transactions
+      responses:
+        '200': { description: Array of transactions }
+
+  /transactions/bulk:
+    post:
+      tags: [Transactions]
+      summary: Submit or dry-run a bulk batch of transactions
+      parameters:
+        - $ref: '#/components/parameters/IntentRationale'
+        - $ref: '#/components/parameters/IntentTaskID'
+        - $ref: '#/components/parameters/IntentTraceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [transactions]
+              properties:
+                atomic: { type: boolean }
+                inflight: { type: boolean }
+                run_async: { type: boolean }
+                dry_run: { type: boolean }
+                transactions:
+                  type: array
+                  items: { $ref: '#/components/schemas/TransactionRequest' }
+      responses:
+        '201': { description: Batch accepted }
+        '200': { description: Dry-run batch projection }
+        '403': { $ref: '#/components/responses/ErrorResponse' }
+
+  /transactions/{id}:
+    parameters:
+      - $ref: '#/components/parameters/EntityID'
+    get:
+      tags: [Transactions]
+      summary: Get transaction by ID
+      responses:
+        '200': { description: Transaction details }
+        '404': { $ref: '#/components/responses/ErrorResponse' }
+
+  /transactions/reference/{reference}:
+    parameters:
+      - name: reference
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Transactions]
+      summary: Look up transaction by idempotency reference
+      responses:
+        '200': { description: Transaction details }
+        '404': { $ref: '#/components/responses/ErrorResponse' }
+
+  /transactions/inflight/{txID}:
+    parameters:
+      - name: txID
+        in: path
+        required: true
+        schema: { type: string }
+    put:
+      tags: [Transactions]
+      summary: Commit or void an inflight reservation (supports dry_run)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [commit, void] }
+                amount: { type: number }
+                precise_amount: { type: string }
+                dry_run: { type: boolean }
+      responses:
+        '200': { description: Inflight update result or preview }
+        '403': { $ref: '#/components/responses/ErrorResponse' }
+
+  /refund-transaction/{id}:
+    parameters:
+      - $ref: '#/components/parameters/EntityID'
+    post:
+      tags: [Transactions]
+      summary: Create a linked refund for an applied transaction
+      responses:
+        '201': { description: Refund created }
+        '403': { $ref: '#/components/responses/ErrorResponse' }
+
+  /transactions/filter:
+    post:
+      tags: [Transactions]
+      summary: Filter transactions with structured predicates
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FilterRequest' }
+      responses:
+        '200': { description: Filtered transactions }
+
+  /api-keys:
+    post:
+      tags: [API Keys]
+      summary: Create or delegate a scoped API key
+      description: |
+        Non-master keys create keys only for their own owner, with concrete scopes
+        they already hold and expiry no later than their own. Delegation ancestry
+        is immutable and descendants inherit narrowed policies and shared budgets.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, scopes]
+              properties:
+                name: { type: string }
+                owner_id: { type: string }
+                scopes:
+                  type: array
+                  items: { type: string }
+                expires_at: { type: string, format: date-time }
+      responses:
+        '201': { description: "API key created (plaintext secret returned once)" }
+        '403': { $ref: '#/components/responses/ErrorResponse' }
+    get:
+      tags: [API Keys]
+      summary: List API keys
+      responses:
+        '200': { description: Array of API keys (without plaintext secrets) }
+
+  /api-keys/{id}:
+    parameters:
+      - $ref: '#/components/parameters/EntityID'
+    delete:
+      tags: [API Keys]
+      summary: Revoke an API key immediately in PostgreSQL
+      responses:
+        '200': { description: Key revoked }
+        '404': { $ref: '#/components/responses/ErrorResponse' }
+
+  /policies/{id}:
+    parameters:
+      - $ref: '#/components/parameters/EntityID'
+    put:
+      tags: [Policies]
+      summary: Create or update an API key's spending policy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KeyPolicy' }
+      responses:
+        '200':
+          description: Saved policy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/KeyPolicy' }
+        '400': { $ref: '#/components/responses/ErrorResponse' }
+        '403': { $ref: '#/components/responses/ErrorResponse' }
+    post:
+      tags: [Policies]
+      summary: Create or update an API key's spending policy (alias of PUT)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KeyPolicy' }
+      responses:
+        '200':
+          description: Saved policy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/KeyPolicy' }
+    get:
+      tags: [Policies]
+      summary: Get an API key's configured spending policy
+      responses:
+        '200': { description: Configured key policy }
+        '404': { $ref: '#/components/responses/ErrorResponse' }
+    delete:
+      tags: [Policies]
+      summary: Delete an API key's local spending policy
+      responses:
+        '204': { description: Policy deleted }
+
+  /policies/{id}/freeze:
+    parameters:
+      - $ref: '#/components/parameters/EntityID'
+    post:
+      tags: [Policies]
+      summary: Freeze an API key and its entire delegation subtree (kill switch)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+      responses:
+        '200':
+          description: Freeze state updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyFreezeState' }
+        '403': { $ref: '#/components/responses/ErrorResponse' }
+
+  /policies/{id}/unfreeze:
+    parameters:
+      - $ref: '#/components/parameters/EntityID'
+    post:
+      tags: [Policies]
+      summary: Lift a subtree freeze on an API key
+      responses:
+        '200':
+          description: Unfreeze state updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyFreezeState' }
+        '403': { $ref: '#/components/responses/ErrorResponse' }
+
+  /policies/effective:
+    get:
+      tags: [Policies]
+      summary: Inspect the calling key's intersected effective policy and remaining multi-window capacity
+      responses:
+        '200': { description: Effective policy and capacity breakdown }
+
+  /approvals:
+    get:
+      tags: [Approvals]
+      summary: List policy approval holds
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [pending, approved, rejected] }
+      responses:
+        '200': { description: Array of policy admissions }
+
+  /approvals/{id}/approve:
+    parameters:
+      - $ref: '#/components/parameters/EntityID'
+    post:
+      tags: [Approvals]
+      summary: Approve a held transaction from an independent principal outside the initiator's delegation family
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+      responses:
+        '200': { description: Admission approved }
+        '403': { description: Self-approval or delegation-family conflict (`POL_SELF_APPROVAL_DENIED`) }
+
+  /approvals/{id}/reject:
+    parameters:
+      - $ref: '#/components/parameters/EntityID'
+    post:
+      tags: [Approvals]
+      summary: Reject a held transaction and release its inflight reservation
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+      responses:
+        '200': { description: Admission rejected }
+        '403': { $ref: '#/components/responses/ErrorResponse' }
+
+  /mcp:
+    post:
+      tags: [MCP]
+      summary: Remote Streamable HTTP MCP endpoint
+      description: |
+        Mounted when `mcp.enabled: true`. Authenticates every request with
+        `X-LedgerForge-Key` or `Authorization: Bearer` and enforces the key's
+        scopes and spending policies fail-closed across tools, resources, and prompts.
+      security:
+        - LedgerForgeKey: []
+        - BearerAuth: []
+      responses:
+        '200': { description: MCP JSON-RPC / Streamable HTTP response }
+        '401': { $ref: '#/components/responses/ErrorResponse' }
+
+components:
+  securitySchemes:
+    LedgerForgeKey:
+      type: apiKey
+      in: header
+      name: X-LedgerForge-Key
+    BearerAuth:
+      type: http
+      scheme: bearer
+
+  parameters:
+    EntityID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+    IntentRationale:
+      name: X-LedgerForge-Intent-Rationale
+      in: header
+      description: Human-readable agent rationale (max 1024 UTF-8 bytes), hashed into `intent_hash` and sealed in Chain v4.
+      schema: { type: string, maxLength: 1024 }
+    IntentTaskID:
+      name: X-LedgerForge-Task-Id
+      in: header
+      description: Agent task identifier (max 256 UTF-8 bytes), sealed in Chain v4 KYA provenance.
+      schema: { type: string, maxLength: 256 }
+    IntentTraceID:
+      name: X-LedgerForge-Trace-Id
+      in: header
+      description: Distributed trace identifier (max 256 UTF-8 bytes).
+      schema: { type: string, maxLength: 256 }
+    IntentHash:
+      name: X-LedgerForge-Intent-Hash
+      in: header
+      description: Pre-computed 64-char lowercase hex SHA-256 intent hash (used only when rationale/task/trace headers are omitted).
+      schema: { type: string, pattern: '^[0-9a-f]{64}$' }
+
+  responses:
+    ErrorResponse:
+      description: Structured LedgerForge error response
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  schemas:
+    TransactionRequest:
+      type: object
+      required: [currency, precision, reference]
+      properties:
+        precise_amount:
+          type: string
+          description: Exact integer minor units as decimal string (preferred over float `amount`).
+          example: "1250"
+        amount:
+          type: number
+          description: Major-unit decimal amount (exact decimal tokens preserved; lossy inputs rejected).
+        precision:
+          type: number
+          description: Positive integer minor-unit multiplier (e.g. 100 for USD cents).
+          example: 100
+        currency: { type: string, example: USD }
+        reference: { type: string, description: Unique idempotency reference. }
+        source: { type: string }
+        destination: { type: string }
+        description: { type: string }
+        allow_overdraft: { type: boolean }
+        overdraft_limit: { type: number }
+        inflight: { type: boolean }
+        skip_queue: { type: boolean }
+        dry_run: { type: boolean }
+        meta_data: { type: object, additionalProperties: true }
+
+    SpendingRule:
+      type: object
+      required: [currency, precision]
+      properties:
+        currency: { type: string, example: USD }
+        precision: { type: number, example: 100 }
+        max_transaction: { type: string, description: Exact minor units as decimal string. }
+        hourly_limit: { type: string }
+        daily_limit: { type: string }
+        lifetime_limit: { type: string }
+        max_txns_per_hour: { type: integer, minimum: 0 }
+        max_txns_per_day: { type: integer, minimum: 0 }
+        approval_above: { type: string }
+        approval_ttl_seconds: { type: integer, minimum: 1 }
+
+    KeyPolicy:
+      type: object
+      required: [rules]
+      properties:
+        api_key_id: { type: string, readOnly: true }
+        version: { type: integer, readOnly: true }
+        deny_all: { type: boolean }
+        frozen: { type: boolean, readOnly: true }
+        frozen_by: { type: string, readOnly: true }
+        frozen_reason: { type: string, readOnly: true }
+        frozen_at: { type: string, format: date-time, readOnly: true }
+        inherited_from:
+          type: array
+          readOnly: true
+          items: { type: string }
+        rules:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/SpendingRule' }
+        ledger_ids: { type: array, items: { type: string } }
+        balance_ids: { type: array, items: { type: string } }
+        source_ledger_ids: { type: array, items: { type: string } }
+        destination_ledger_ids: { type: array, items: { type: string } }
+        source_balance_ids: { type: array, items: { type: string } }
+        destination_balance_ids: { type: array, items: { type: string } }
+
+    PolicyFreezeState:
+      type: object
+      properties:
+        api_key_id: { type: string }
+        frozen: { type: boolean }
+        reason: { type: string }
+        frozen_by: { type: string }
+        frozen_at: { type: string, format: date-time }
+
+    FilterRequest:
+      type: object
+      properties:
+        filters:
+          type: array
+          items:
+            type: object
+            required: [field, operator]
+            properties:
+              field: { type: string }
+              operator: { type: string }
+              value: {}
+        limit: { type: integer, minimum: 1 }
+        offset: { type: integer, minimum: 0 }
+
+    ErrorEnvelope:
+      type: object
+      properties:
+        error: { type: string }
+        error_detail:
+          type: object
+          properties:
+            code:
+              type: string
+              description: Canonical domain-prefixed code (GEN_*, AUTH_*, TXN_*, BAL_*, POL_*, etc.)
+              example: POL_DAILY_LIMIT_EXCEEDED
+            message: { type: string }
+            details: { type: object, additionalProperties: true }
