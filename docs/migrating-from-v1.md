@@ -1,7 +1,11 @@
 # Moving from v1
 
 Version 2 is a new engine with a new API and schema. It does not upgrade a v1 database in place: it copies the
-history into a new v2 workspace and proves that every account matches.
+history into a new v2 workspace and checks that every account matches.
+
+This repository contained version 1 until version 2.0.0 replaced it. Your v1 deployment is not affected until you switch,
+and nothing in v2 changes a v1 database. The code that calls v1 has to be adapted, because the API is different. If
+you depend on a feature listed as not part of v2.0 below, there is no replacement for it in v2 yet.
 
 ## Before you start
 
@@ -20,6 +24,9 @@ WORKSPACE=$(ledgerforge workspace create --name 'Production')
 ledgerforge import-v1 --workspace "$WORKSPACE" > import-report.json
 ledgerforge verify
 ```
+
+`verify` exits with 3 and says that events are not sealed yet until `ledgerforge serve` has run for a few seconds with this
+database. Start it, then run `verify` again: it should exit with 0.
 
 If it is interrupted, run it again: it continues without duplicating anything. It ends by comparing credits, debits and
 holds on every account with v1, and fails if one differs.

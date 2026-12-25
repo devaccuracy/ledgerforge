@@ -1,5 +1,5 @@
 # PostgreSQL and LedgerForge, reachable from this machine only.
-#   POSTGRES_PASSWORD=$(openssl rand -hex 24) docker compose up --build
+# Put POSTGRES_PASSWORD in a file named .env first; the README shows how.
 # The password becomes part of a URL, so use letters and digits.
 services:
   postgres:

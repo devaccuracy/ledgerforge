@@ -16,9 +16,9 @@ credentials or sensitive financial data in public issues.
 When a new minor or major release line ships, this table will name the lines
 that receive fixes.
 
-Use release binaries or images from this repository and keep the Go runtime and
-service dependencies current. Support covers the repository's code, published
-images and deployment defaults; operators remain responsible for deployment
+Use release binaries, or images built from a release tag of this repository, and keep the Go runtime and
+service dependencies current. Support covers the repository's code, release
+binaries, Dockerfile and deployment defaults; operators remain responsible for deployment
 configuration and third-party infrastructure.
 
 ## Private reporting

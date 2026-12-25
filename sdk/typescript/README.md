@@ -1,6 +1,13 @@
 # LedgerForge for TypeScript
 
-No runtime dependencies. Node 20 or later.
+No runtime dependencies. Node 20 or later. The package is not on npm yet, so build it from the repository:
+
+```sh
+git clone --branch v2.0.0 https://github.com/devaccuracy/ledgerforge.git
+npm --prefix ledgerforge/sdk/typescript ci
+npm --prefix ledgerforge/sdk/typescript run build
+npm install ./ledgerforge/sdk/typescript   # in your project
+```
 
 ```ts
 import { ConnectionError, LedgerForge, LedgerForgeError, toMinorUnits } from "@ledgerforge/sdk";

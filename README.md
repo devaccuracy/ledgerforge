@@ -1,11 +1,21 @@
 <p align="center">
+  <a href="https://ledgerforge.io">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wordmark-dark.png">
     <img src="docs/assets/wordmark-light.png" alt="LedgerForge" width="300">
   </picture>
+  </a>
 </p>
 
 <p align="center"><strong>A double-entry ledger that lets AI agents move money within limits you set.</strong></p>
+
+<p align="center">
+  <a href="https://ledgerforge.io">Website</a> ·
+  <a href="docs/spec.md">Specification</a> ·
+  <a href="docs/security.md">Security model</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="https://github.com/devaccuracy/ledgerforge/releases">Releases</a>
+</p>
 
 LedgerForge records money movement for wallets, payouts, marketplaces and billing. AI agents are
 first-class actors in it: each one has its own identity, budget and allowed accounts, larger payments wait
@@ -20,15 +30,26 @@ agent ── POST /v2/transfers ──▶ policy ──▶ allowed            po
                                   └──────▶ refused            says which rule, the limit and what is left
 ```
 
+> **Coming from version 1?** Version 2 is a new engine with a new API and database schema, not an upgrade in place.
+> `ledgerforge import-v1` copies the ledger data into a new database. Reconciliation, identities and tokenization,
+> balance monitors and full-text search are not part of version 2. Read [Moving from v1](docs/migrating-from-v1.md)
+> before you switch.
+
 ## Try it
 
-You need Docker.
+You need Git, Docker with Compose, and OpenSSL to generate the secrets. Port 8420 must be free.
 
 ```sh
-export POSTGRES_PASSWORD=$(openssl rand -hex 24) LF_SIGNING_KEY=$(openssl rand -base64 32)
+git clone https://github.com/devaccuracy/ledgerforge.git
+cd ledgerforge
+echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env
+echo "LF_SIGNING_KEY=$(openssl rand -base64 32)" >> .env
 docker compose up --build -d --wait
 docker compose exec ledgerforge /ledgerforge demo
 ```
+
+This builds the image from source, starts it with PostgreSQL, and makes the API available at `localhost:8420` on this
+machine only. Create `.env` once and keep it: the database stores the password when it first starts.
 
 `demo` fills a workspace with a fictional travel company and prints two keys: one for its supplier payments
 agent, and one for the finance desk. The agent may pay hotels and airlines, up to 20,000 USD at a time, and needs
@@ -56,7 +77,8 @@ curl -s localhost:8420/v2/transfers -H "Authorization: Bearer $KEY" -d '{
 }'
 ```
 
-The second answer has an `approval_id`. Approve it as the finance desk, and the payment is posted:
+The second answer has the status `awaiting_approval` and an `approval_id`. Put that ID in the address below to approve
+the payment as the finance desk, and it is posted:
 
 ```sh
 export APPROVER=lfk_...   # the other key printed by demo
@@ -66,11 +88,34 @@ curl -s localhost:8420/v2/approvals/apr_.../approve -H "Authorization: Bearer $A
 }'
 ```
 
-Connect an agent over MCP with the same key and the same limits:
+Connect an agent over MCP with the same key and the same limits. For example, in Claude Code:
 
 ```sh
 claude mcp add --transport http ledgerforge http://localhost:8420/mcp --header "Authorization: Bearer $KEY"
 ```
+
+Check the books and the audit trail. Exit code 0 means no findings; 3 means that the newest events are not sealed yet, so
+try again after a few seconds:
+
+```sh
+docker compose exec ledgerforge /ledgerforge verify
+```
+
+When you are done, `docker compose down` stops everything, and `docker compose down -v` also deletes the data.
+
+## Install
+
+- **Binaries** for Linux, macOS and Windows, with SHA-256 checksums, are on the
+  [releases page](https://github.com/devaccuracy/ledgerforge/releases).
+- **With Go 1.26:** `go install github.com/devaccuracy/ledgerforge/v2/cmd/ledgerforge@latest`
+- **Container image:** `docker build --build-arg VERSION=v2.0.0 -t ledgerforge .` in a checkout of the tag `v2.0.0`
+
+`ledgerforge serve` needs one setting, `LF_DATABASE_URL`, and a PostgreSQL login that owns its database and has
+`CREATEROLE`. LedgerForge is tested with PostgreSQL 18. Read [your job](docs/security.md#your-job) and
+[running it](docs/security.md#running-it) before you use it for real money. All settings are in the
+[specification](docs/spec.md#configuration).
+
+LedgerForge Cloud, a hosted version, is in private beta: [ledgerforge.io/cloud](https://ledgerforge.io/cloud).
 
 ## What it does
 
@@ -120,7 +165,8 @@ make check     # format, vet, race tests, SDK tests, build
 ```
 
 `test/system` runs the real binary, kills it repeatedly under load, and checks that no money was lost, paid
-twice or spent over budget.
+twice or spent over budget. [CONTRIBUTING.md](CONTRIBUTING.md) says how to run it and how to send a change. Report
+vulnerabilities [privately](SECURITY.md), not in an issue.
 
 ## License
 
