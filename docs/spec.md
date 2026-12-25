@@ -255,11 +255,17 @@ step the ancestor nearest the root is reported:
   When events of such a workspace wait for long, `sealing_waits` in the audit status says so.
 - **Stops.** A running sealer remembers every chain head, from its start on. If the database's chain goes
   back or changes, it logs an error and records a stop. Every sealer honours the stop, also one that starts
-  later, and `sealing_stopped` in the audit status shows it. Only an operator ends it, with
-  `ledgerforge audit resume --workspace ID`, which prints the remembered chain head and the present one and
-  appends them as the event `audit.resumed`. **After restoring a backup on purpose, run that command.**
-  Changes made while no sealer runs are not noticed this way. The stop is a row in the same database, so
-  whoever can change the chain can also remove it; the log line stays.
+  later, `sealing_stopped` in the audit status shows it, and Verify reports it as a finding. A sealer looks
+  when the workspace has a new event, so a quiet workspace stops at its next event.
+- **Resuming.** Only an operator ends a stop, with `ledgerforge audit resume --workspace ID`. It prints the
+  present chain head and, if there was a stop, the remembered one, and appends them as the event
+  `audit.resumed`. **After restoring a backup on purpose, run it for each workspace**; it need not have
+  stopped yet. Running sealers then compare the chain with the head in the newest such event (by `pos`)
+  instead of the one they remember, so a later change still stops them, and so does an event they cannot
+  read. Each logs the resume that it accepts.
+- **Limits of stops.** Changes made while no sealer runs are not noticed this way. The stop is a row in the
+  same database, so whoever can change the chain can also remove it, and can invent a well-formed
+  `audit.resumed` event. That leaves a line in the log of every running sealer.
 - One response has at most 200 receipts and 4 MiB of payloads for a transfer, otherwise 413.
 - Say **tamper-evident**, never tamper-proof. Without an external anchor, someone who can write to the
   database can also rewrite the chain, and a signing key does not prevent it. The docs must say so. An

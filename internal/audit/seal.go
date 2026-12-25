@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -84,17 +85,18 @@ func (s *Service) start(ctx context.Context) error {
 		return nil
 	}
 	rows, err := s.db.Pool.Query(ctx, `SELECT h.workspace_id, h.seq, h.hash,
-			coalesce((SELECT max(e.id COLLATE "C") FROM lf.events e WHERE e.workspace_id = h.workspace_id AND e.subject_type = 'audit' AND e.subject_id = h.workspace_id AND e.type = $1), '')
+			ARRAY(SELECT e.id FROM lf.events e WHERE e.workspace_id = h.workspace_id AND e.subject_type = 'audit' AND e.subject_id = h.workspace_id AND e.type = $1 ORDER BY e.pos)
 		FROM lf.chain_heads h`, store.EventAuditResumed)
 	if err != nil {
 		return fmt.Errorf("load the chain heads: %w", err)
 	}
 	heads := map[string]chainHead{}
-	var ws, resumed string
+	var ws string
 	var seq int64
 	var hash []byte
-	if _, err := pgx.ForEachRow(rows, []any{&ws, &seq, &hash, &resumed}, func() error {
-		h := chainHead{seq: seq, resumed: resumed}
+	var resumes []string
+	if _, err := pgx.ForEachRow(rows, []any{&ws, &seq, &hash, &resumes}, func() error {
+		h := chainHead{seq: seq, resumes: slices.Clone(resumes)}
 		copy(h.hash[:], hash)
 		heads[ws] = h
 		return nil
@@ -159,9 +161,24 @@ func (s *Service) unsealed(ctx context.Context) ([]string, error) {
 type chainHead struct {
 	seq  int64
 	hash proof.Hash
-	// resumed is the newest audit.resumed event known with this head. A newer one means that
-	// an operator accepted another chain since.
-	resumed string
+	// resumes are the audit.resumed events known with this head, in the order of writing. Another
+	// newest one means that an operator accepted a chain since. IDs tell which are known,
+	// because positions can repeat after a restore, and clocks can be wrong.
+	resumes []string
+	payload string // of the newest resume, only in a head read from the database
+}
+
+func (h chainHead) lastResume() string {
+	if len(h.resumes) == 0 {
+		return ""
+	}
+	return h.resumes[len(h.resumes)-1]
+}
+
+// newResume tells whether stored has a newest resume that h does not know.
+func (h chainHead) newResume(stored chainHead) bool {
+	last := stored.lastResume()
+	return last != "" && !slices.Contains(h.resumes, last)
 }
 
 // memory holds the newest chain head this process saw in each workspace. A database whose chain
@@ -184,17 +201,24 @@ func (m *memory) get(ws string) chainHead {
 }
 
 // advance never moves back, because two calls can finish out of order, unless an operator
-// accepted another chain. signed says whether the newest checkpoint has a signature.
-func (m *memory) advance(ws string, h chainHead, signed bool) {
+// accepted another chain; then resumed is true. signed says whether the newest checkpoint has a
+// signature.
+func (m *memory) advance(ws string, h chainHead, signed bool) (resumed bool) {
 	m.Lock()
 	defer m.Unlock()
-	if known := m.heads[ws]; h.resumed > known.resumed || h.resumed == known.resumed && h.seq > known.seq {
+	known := m.heads[ws]
+	resumed = known.newResume(h)
+	if resumed || h.lastResume() == known.lastResume() && h.seq > known.seq {
+		// Keep the resumes that a restore removed, so that they never count as new again.
+		all := slices.DeleteFunc(slices.Clone(known.resumes), func(id string) bool { return slices.Contains(h.resumes, id) })
+		h.resumes, h.payload = append(all, h.resumes...), ""
 		m.heads[ws] = h
 	}
 	if signed {
 		delete(m.unsigned, ws)
 	}
 	delete(m.reported, ws)
+	return resumed
 }
 
 // firstReport is true once for each interruption, so the log is not flooded.
@@ -208,14 +232,39 @@ func (m *memory) firstReport(ws string) bool {
 	return true
 }
 
+const resumeAdvice = "; sealing has stopped. Compare with an exported anchor, and run `ledgerforge audit resume` only if the change was intended, such as a restored backup"
+
+// acceptedHead reads the chain head that an operator accepted.
+func acceptedHead(payload string) (chainHead, bool) {
+	var p domain.SealingResume
+	if err := json.Unmarshal([]byte(payload), &p); err != nil {
+		return chainHead{}, false
+	}
+	hash, err := proof.ParseHash(p.CurrentHash)
+	return chainHead{seq: p.CurrentSeq, hash: hash}, err == nil && p.CurrentSeq >= 0 && (p.CurrentSeq == 0) == (hash == proof.Hash{})
+}
+
 // checkHead compares the stored chain with a head seen earlier and returns what is wrong, or "".
-func checkHead(ctx context.Context, tx pgx.Tx, ws string, known, stored chainHead) (string, error) {
-	if known.seq == 0 || stored.resumed > known.resumed {
+// After a new resume, the head that the operator accepted takes the place of the earlier one.
+// expected is the head it compared with.
+func checkHead(ctx context.Context, tx pgx.Tx, ws string, known, stored chainHead) (problem string, expected chainHead, err error) {
+	if known.newResume(stored) {
+		accepted, ok := acceptedHead(stored.payload)
+		if !ok {
+			return fmt.Sprintf("the event %s says that sealing was resumed, but its payload cannot be read%s", stored.lastResume(), resumeAdvice), known, nil
+		}
+		known = accepted
+	}
+	problem, err = compareHead(ctx, tx, ws, known, stored)
+	return problem, known, err
+}
+
+func compareHead(ctx context.Context, tx pgx.Tx, ws string, known, stored chainHead) (string, error) {
+	if known.seq == 0 {
 		return "", nil
 	}
-	const advice = "; sealing has stopped. Compare with an exported anchor, and run `ledgerforge audit resume` only if the change was intended, such as a restored backup"
 	if stored.seq < known.seq {
-		return fmt.Sprintf("the chain went back from event %d to %d%s", known.seq, stored.seq, advice), nil
+		return fmt.Sprintf("the chain went back from event %d to %d%s", known.seq, stored.seq, resumeAdvice), nil
 	}
 	hash := stored.hash[:]
 	if stored.seq > known.seq { // another process sealed more; it must have built on what we know
@@ -228,7 +277,7 @@ func checkHead(ctx context.Context, tx pgx.Tx, ws string, known, stored chainHea
 		}
 	}
 	if !bytes.Equal(hash, known.hash[:]) {
-		return fmt.Sprintf("the hash of sealed event %d has changed%s", known.seq, advice), nil
+		return fmt.Sprintf("the hash of sealed event %d has changed%s", known.seq, resumeAdvice), nil
 	}
 	return "", nil
 }
@@ -245,8 +294,8 @@ func readStop(ctx context.Context, tx pgx.Tx, ws string) (problem string, err er
 func readHead(ctx context.Context, tx pgx.Tx, ws string) (chainHead, error) {
 	var h chainHead
 	var hash []byte
-	err := tx.QueryRow(ctx, `SELECT coalesce(max(id COLLATE "C"), '') FROM lf.events
-		WHERE workspace_id = $1 AND subject_type = 'audit' AND subject_id = $1 AND type = $2`, ws, store.EventAuditResumed).Scan(&h.resumed)
+	err := tx.QueryRow(ctx, `SELECT coalesce(array_agg(id ORDER BY pos), '{}'), coalesce((array_agg(payload::text ORDER BY pos DESC))[1], '') FROM lf.events
+		WHERE workspace_id = $1 AND subject_type = 'audit' AND subject_id = $1 AND type = $2`, ws, store.EventAuditResumed).Scan(&h.resumes, &h.payload)
 	if err != nil {
 		return h, err
 	}
@@ -274,8 +323,8 @@ func lockSealing(ctx context.Context, tx pgx.Tx, ws, function string) pgx.Row {
 	return tx.QueryRow(ctx, `SELECT `+function+`(hashtextextended('lf_seal:' || $1, 0))::text`, ws)
 }
 
-// ResumeSealing ends a stop. The event records what was accepted, and it is also what tells
-// running sealers to forget the chain they remember.
+// ResumeSealing accepts the present chain and ends a stop, if there is one. The event records
+// what was accepted, and running sealers then compare with that instead of what they remember.
 func (s *Service) ResumeSealing(ctx context.Context, a domain.Actor) (domain.SealingResume, error) {
 	var out domain.SealingResume
 	if !a.Operator {
@@ -286,22 +335,38 @@ func (s *Service) ResumeSealing(ctx context.Context, a domain.Actor) (domain.Sea
 		if err := lockSealing(ctx, tx, a.WorkspaceID, "pg_advisory_xact_lock").Scan(&done); err != nil {
 			return err
 		}
-		var hash []byte
-		err := tx.QueryRow(ctx, `DELETE FROM lf.sealing_stops WHERE workspace_id = $1 RETURNING problem, stopped_at, remembered_seq, remembered_hash`, a.WorkspaceID).
-			Scan(&out.Problem, &out.StoppedAt, &out.RememberedSeq, &hash)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return domain.E(http.StatusConflict, domain.CodeInvalidState, "sealing is not stopped in workspace %s", a.WorkspaceID)
-		}
-		if err != nil {
+		out = domain.SealingResume{}
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM lf.workspaces WHERE id = $1)`, a.WorkspaceID).Scan(&exists); err != nil {
 			return err
+		}
+		if !exists {
+			return domain.NotFound("workspace", a.WorkspaceID)
+		}
+		var hash []byte
+		var at time.Time
+		err := tx.QueryRow(ctx, `DELETE FROM lf.sealing_stops WHERE workspace_id = $1 RETURNING problem, stopped_at, remembered_seq, remembered_hash`, a.WorkspaceID).
+			Scan(&out.Problem, &at, &out.RememberedSeq, &hash)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			at = at.UTC()
+			out.StoppedAt, out.RememberedHash = &at, hex.EncodeToString(hash)
 		}
 		head, err := readHead(ctx, tx, a.WorkspaceID)
 		if err != nil {
 			return err
 		}
-		out.StoppedAt, out.RememberedHash = out.StoppedAt.UTC(), hex.EncodeToString(hash)
 		out.CurrentSeq, out.CurrentHash = head.seq, head.hash.String()
-		_, err = store.Append(ctx, tx, a.WorkspaceID, store.EventAuditResumed, a.WorkspaceID, a.ID(), out)
+		ev, err := store.Append(ctx, tx, a.WorkspaceID, store.EventAuditResumed, a.WorkspaceID, a.ID(), out)
+		if err != nil {
+			return err
+		}
+		if head, err = readHead(ctx, tx, a.WorkspaceID); err == nil && head.lastResume() != ev.ID {
+			return domain.E(http.StatusConflict, domain.CodeInvalidState,
+				"the event %s has a later position than any new event, so sealers would ignore this resume; check lf.events and its pos sequence", head.lastResume())
+		}
 		return err
 	})
 	if err != nil {
@@ -332,13 +397,13 @@ func (s *Service) sealBatch(ctx context.Context, ws string, batch int) (sealed i
 		if err != nil {
 			return err
 		}
-		known := s.memory.get(ws)
-		if stopped, err = checkHead(ctx, tx, ws, known, head); err != nil {
+		var expected chainHead
+		if stopped, expected, err = checkHead(ctx, tx, ws, s.memory.get(ws), head); err != nil {
 			return err
 		}
 		if stopped != "" {
 			_, err := tx.Exec(ctx, `INSERT INTO lf.sealing_stops (workspace_id, problem, remembered_seq, remembered_hash) VALUES ($1, $2, $3, $4)
-				ON CONFLICT DO NOTHING`, ws, stopped, known.seq, known.hash[:])
+				ON CONFLICT DO NOTHING`, ws, stopped, expected.seq, expected.hash[:])
 			return err
 		}
 		if stopped, err = readStop(ctx, tx, ws); err != nil || stopped != "" {
@@ -424,14 +489,14 @@ func (s *Service) sealBatch(ctx context.Context, ws string, batch int) (sealed i
 		}
 		return 0, nil
 	}
+	if locked && s.memory.advance(ws, head, signed) {
+		slog.Warn("audit resume accepted; the chain remembered before is forgotten", "workspace", ws, "event", head.lastResume(), "accepted", head.payload)
+	}
 	if needsKey {
 		if s.memory.firstReport(ws + " key") {
 			slog.Error("this server has no LF_SIGNING_KEY and cannot seal a workspace whose checkpoints are signed; every server that seals needs the key", "workspace", ws)
 		}
 		return 0, nil
-	}
-	if locked {
-		s.memory.advance(ws, head, signed)
 	}
 	return sealed, nil
 }

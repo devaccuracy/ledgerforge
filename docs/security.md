@@ -52,9 +52,10 @@ An anchor covers events up to its newest checkpoint. Later events, and events no
 are not covered until the next export. A receipt that a counterparty already holds is evidence too: it stops matching
 if that history is rewritten.
 
-If the chain goes back or changes under a running server, sealing stops for that workspace and the audit status says so.
-Find out why first. If you restored a backup on purpose, continue with `ledgerforge audit resume --workspace ID`, which
-records what it accepted.
+If the chain goes back or changes under a running server, sealing stops at the next event in that workspace. The audit
+status and `ledgerforge verify` then say so. Find out why before you continue. After restoring a backup on purpose, run
+`ledgerforge audit resume --workspace ID` for each workspace. You can do that at once, before sealing stops. It records
+the chain head that you accepted, and running servers log it.
 
 Verification proves that the records are consistent. It cannot prove that a bank payment happened or that a business
 decision was right.

@@ -206,12 +206,17 @@ func TestAuditExport(t *testing.T) {
 func TestAuditResume(t *testing.T) {
 	c := newCLI()
 	c.want(t, 2, "audit", "resume")
-	c.fake.Results["ResumeSealing"] = domain.SealingResume{Problem: "the chain went back", RememberedSeq: 9, RememberedHash: "aa", CurrentSeq: 4, CurrentHash: "bb"}
+	c.fake.Results["ResumeSealing"] = domain.SealingResume{Problem: "the chain went back", StoppedAt: new(time.Now()), RememberedSeq: 9, RememberedHash: "aa", CurrentSeq: 4, CurrentHash: "bb"}
 	c.want(t, 0, "audit", "resume", "--workspace", "wsp_1")
 	for _, want := range []string{"the chain went back", "event 9, hash aa", "event 4, hash bb"} {
 		if !strings.Contains(c.out.String(), want) {
 			t.Errorf("%q is missing from %s", want, &c.out)
 		}
+	}
+	c.fake.Results["ResumeSealing"] = domain.SealingResume{CurrentSeq: 4, CurrentHash: "bb"}
+	c.want(t, 0, "audit", "resume", "--workspace", "wsp_1")
+	if out := c.out.String(); !strings.Contains(out, "sealing had not stopped") || strings.Contains(out, "remembered") || !strings.Contains(out, "event 4, hash bb") {
+		t.Errorf("without a stop: %s", out)
 	}
 	if call, ok := c.fake.Last("ResumeSealing"); !ok || call.Actor.WorkspaceID != "wsp_1" {
 		t.Errorf("%+v", call)

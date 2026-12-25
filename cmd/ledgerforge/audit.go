@@ -201,7 +201,7 @@ func (a *app) auditExport(ctx context.Context, args []string) error {
 	return printJSON(a, all)
 }
 
-// auditResume is the only way to end a sealing stop.
+// auditResume accepts the present chain. It is the only way to end a sealing stop.
 func (a *app) auditResume(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("audit resume", flag.ContinueOnError)
 	workspace := fs.String("workspace", "", "workspace ID (required)")
@@ -220,9 +220,14 @@ func (a *app) auditResume(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(a.stdout, "problem:    %s\nstopped at: %s\nremembered: event %d, hash %s\nnow:        event %d, hash %s\n",
-		r.Problem, r.StoppedAt.Format("2006-01-02T15:04:05Z07:00"), r.RememberedSeq, r.RememberedHash, r.CurrentSeq, r.CurrentHash)
-	fmt.Fprintln(a.stderr, "Sealing resumes on the chain that the database has now. An audit.resumed event records this.")
+	if r.StoppedAt != nil {
+		fmt.Fprintf(a.stdout, "problem:    %s\nstopped at: %s\nremembered: event %d, hash %s\n",
+			r.Problem, r.StoppedAt.Format("2006-01-02T15:04:05Z07:00"), r.RememberedSeq, r.RememberedHash)
+	} else {
+		fmt.Fprintln(a.stdout, "problem:    none; sealing had not stopped")
+	}
+	fmt.Fprintf(a.stdout, "now:        event %d, hash %s\n", r.CurrentSeq, r.CurrentHash)
+	fmt.Fprintln(a.stderr, "Sealing continues on the chain that the database has now. An audit.resumed event records this.")
 	return nil
 }
 

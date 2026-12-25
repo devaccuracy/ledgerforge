@@ -84,7 +84,7 @@ func (s *Service) Verify(ctx context.Context, a domain.Actor, anchor []domain.Ch
 		if err != nil {
 			return err
 		}
-		for _, step := range []func() error{v.money, v.transfers, v.resources, v.denials, v.chain, func() error { return v.anchor(anchor) }} {
+		for _, step := range []func() error{v.money, v.transfers, v.resources, v.denials, v.chain, v.stop, func() error { return v.anchor(anchor) }} {
 			if err := step(); err != nil {
 				return err
 			}
@@ -658,6 +658,14 @@ type sealedHash struct {
 // chain recomputes every event hash, Merkle root and signature. Each comparison uses the
 // stored value of its neighbour, so one change is reported where it happened and does not
 // cascade through the rest of the chain.
+func (v *verifier) stop() error {
+	problem, err := readStop(v.ctx, v.tx, v.ws)
+	if err == nil && problem != "" {
+		v.out.add("sealing_stopped", "workspace "+v.ws, "none", "a stop", "%s", problem)
+	}
+	return err
+}
+
 func (v *verifier) chain() error {
 	// A checkpoint whose last event is gone does not show up in the join below.
 	orphans := map[int64]bool{}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -804,6 +805,9 @@ func TestStoppedStateIsShared(t *testing.T) {
 	if _, err := apiOnly.ResumeSealing(ctx, f.auditor); !domain.IsCode(err, domain.CodeForbidden) {
 		t.Errorf("a tenant resumed sealing: %v", err)
 	}
+	if r := f.verify(); r.OK || r.Findings[len(r.Findings)-1].Kind != "sealing_stopped" {
+		t.Errorf("Verify does not mention the stop: %+v", r.Findings)
+	}
 	r := f.resume()
 	if r.RememberedSeq != seeded || len(r.RememberedHash) != 64 || r.CurrentSeq != 0 || !strings.Contains(r.Problem, "went back") {
 		t.Errorf("%+v", r)
@@ -825,16 +829,134 @@ func TestStoppedStateIsShared(t *testing.T) {
 	if err != nil || len(page.Data) != 1 || page.Data[0].ActorID != "operator" || !strings.Contains(string(page.Data[0].Payload), r.RememberedHash) {
 		t.Errorf("%+v, %v", page.Data, err)
 	}
-	if _, err := f.svc.ResumeSealing(ctx, domain.Actor{Operator: true, WorkspaceID: f.ws}); !domain.IsCode(err, domain.CodeInvalidState) {
-		t.Errorf("resumed twice: %v", err)
-	}
-
 	// Accepting one change does not accept the next.
 	f.tamper(`DELETE FROM lf.checkpoints WHERE workspace_id = $1`, f.ws)
 	f.tamper(`DELETE FROM lf.chain_heads WHERE workspace_id = $1`, f.ws)
 	f.tamper(`UPDATE lf.events SET seq = NULL, hash = NULL, prev_hash = NULL WHERE workspace_id = $1`, f.ws)
 	if n := f.seal(0); n != 0 || stopped() == "" {
 		t.Errorf("a second rewrite: sealed %d, stopped %q", n, stopped())
+	}
+}
+
+// rewind takes the whole chain away, as a rewrite or a restored backup would.
+func (f *fixture) rewind() {
+	f.t.Helper()
+	f.tamper(`DELETE FROM lf.checkpoints WHERE workspace_id = $1`, f.ws)
+	f.tamper(`DELETE FROM lf.chain_heads WHERE workspace_id = $1`, f.ws)
+	f.tamper(`UPDATE lf.events SET seq = NULL, hash = NULL, prev_hash = NULL WHERE workspace_id = $1`, f.ws)
+}
+
+func (f *fixture) stopped() string {
+	f.t.Helper()
+	st, err := f.svc.Status(ctx, f.auditor)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return st.SealingStopped
+}
+
+func captureLog(t *testing.T) *bytes.Buffer {
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &buf
+}
+
+func TestResumeAcceptsOnlyTheHeadItNames(t *testing.T) {
+	log := captureLog(t)
+	f := newFixture(t, storetest.New(t), signer(t, 1))
+	f.seal(0)
+	f.resume()
+	// Changed again before the running sealer saw the resume.
+	f.rewind()
+	if n := f.seal(0); n != 0 || !strings.Contains(f.stopped(), fmt.Sprintf("from event %d to 0", seeded)) {
+		t.Errorf("sealed %d, stopped %q", n, f.stopped())
+	}
+	if strings.Contains(log.String(), "audit resume accepted") {
+		t.Errorf("logged as accepted: %s", log)
+	}
+	r := f.resume()
+	if n := f.seal(0); n == 0 || f.stopped() != "" {
+		t.Errorf("sealed %d, stopped %q", n, f.stopped())
+	}
+	f.post()
+	f.seal(0)
+	if n := strings.Count(log.String(), "audit resume accepted"); n != 1 || r.CurrentSeq != 0 {
+		t.Errorf("logged %d times, %+v: %s", n, r, log)
+	}
+	f.clean("resumed")
+}
+
+func TestUnreadableResumeIsAStop(t *testing.T) {
+	for _, payload := range []string{`{}`, `[]`, `{"current_seq":3,"current_hash":"zz"}`, `{"current_seq":-1,"current_hash":"` + strings.Repeat("0", 64) + `"}`,
+		`{"current_hash":"` + strings.Repeat("a", 64) + `"}`} {
+		f := newFixture(t, storetest.New(t), nil)
+		f.seal(0)
+		f.tamper(`INSERT INTO lf.events (id, workspace_id, type, subject_type, subject_id, actor_id, payload, occurred_at)
+			VALUES ('evt_zz', $1, 'audit.resumed', 'audit', $1, 'system', $2::text::json, now())`, f.ws, payload)
+		if n := f.seal(0); n != 0 || !strings.Contains(f.stopped(), "cannot be read") {
+			t.Errorf("%s: sealed %d, stopped %q", payload, n, f.stopped())
+		}
+	}
+}
+
+func TestResumeRightAfterARestore(t *testing.T) {
+	f := newFixture(t, storetest.New(t), signer(t, 1))
+	f.seal(0)
+	restore := func() { // to the state after the first seal
+		f.tamper(`DELETE FROM lf.checkpoints WHERE workspace_id = $1 AND to_seq > $2`, f.ws, seeded)
+		f.tamper(`DELETE FROM lf.events WHERE workspace_id = $1 AND (seq > $2 OR seq IS NULL)`, f.ws, seeded)
+		f.tamper(`UPDATE lf.chain_heads SET seq = $2, hash = (SELECT hash FROM lf.events WHERE workspace_id = $1 AND seq = $2) WHERE workspace_id = $1`, f.ws, seeded)
+	}
+	add := func() {
+		if err := f.db.InSystem(ctx, func(tx pgx.Tx) error {
+			_, err := store.Append(ctx, tx, f.ws, "test.event", "x", "x", nil)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add()
+	f.seal(0)
+	for i := range 3 { // each restore also loses the resume before it
+		restore()
+		if i > 0 { // the position of the next event goes back too
+			f.tamper(`SELECT setval(pg_get_serial_sequence('lf.events', 'pos'), (SELECT max(pos) FROM lf.events)) WHERE $1 <> ''`, f.ws)
+		}
+		r := f.resume()
+		if r.Problem != "" || r.StoppedAt != nil || r.CurrentSeq != seeded {
+			t.Errorf("%+v", r)
+		}
+		add()
+		if n := f.seal(0); n != 2 || f.stopped() != "" {
+			t.Errorf("restore %d: sealed %d, stopped %q", i, n, f.stopped())
+		}
+	}
+	if _, err := f.svc.ResumeSealing(ctx, domain.Actor{Operator: true, WorkspaceID: "wsp_none"}); !domain.IsCode(err, domain.CodeNotFound) {
+		t.Errorf("an unknown workspace: %v", err)
+	}
+}
+
+func TestResumeDoesNotDependOnClocks(t *testing.T) {
+	f := newFixture(t, storetest.New(t), nil)
+	f.seal(0)
+	f.rewind()
+	f.seal(0)
+	f.resume()
+	// As if that command had run on a machine whose clock was far ahead.
+	f.tamper(`UPDATE lf.events SET id = 'evt_7' || substr(id, 6) WHERE workspace_id = $1 AND type = 'audit.resumed'`, f.ws)
+	f.seal(0)
+	f.rewind()
+	f.seal(0)
+	f.resume()
+	if n := f.seal(0); n == 0 || f.stopped() != "" {
+		t.Errorf("sealed %d, stopped %q", n, f.stopped())
+	}
+	f.tamper(`INSERT INTO lf.events (id, workspace_id, type, subject_type, subject_id, actor_id, payload, occurred_at, pos) OVERRIDING SYSTEM VALUE
+		VALUES ('evt_far', $1, 'audit.resumed', 'audit', $1, 'x', '{}', now(), 1000000000)`, f.ws)
+	if _, err := f.svc.ResumeSealing(ctx, domain.Actor{Operator: true, WorkspaceID: f.ws}); !domain.IsCode(err, domain.CodeInvalidState) {
+		t.Errorf("a resume that no sealer would follow: %v", err)
 	}
 }
 

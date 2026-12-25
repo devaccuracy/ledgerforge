@@ -178,8 +178,10 @@ func (s *Service) Status(ctx context.Context, a domain.Actor) (domain.AuditStatu
 		if head.seq > 0 {
 			st.SealedSeq, st.HeadHash = head.seq, head.hash.String()
 		}
-		if st.SealingStopped, err = checkHead(ctx, tx, a.WorkspaceID, known, head); err != nil {
-			return err
+		if known.seq > 0 { // a server that does not seal remembers nothing
+			if st.SealingStopped, _, err = checkHead(ctx, tx, a.WorkspaceID, known, head); err != nil {
+				return err
+			}
 		}
 		if st.SealingStopped == "" {
 			if st.SealingStopped, err = readStop(ctx, tx, a.WorkspaceID); err != nil {
