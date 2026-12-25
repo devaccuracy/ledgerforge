@@ -26,6 +26,10 @@ func parseQuery(raw string) (*query, error) {
 		if len(v) > 1 {
 			return nil, domain.Invalid("query parameter %q appears more than once", name)
 		}
+		// An empty filter would otherwise mean no filter. The empty cursor is the first page.
+		if v[0] == "" && name != "cursor" {
+			return nil, domain.Invalid("query parameter %q is empty; give it a value or leave it out", name).With("parameter", name)
+		}
 	}
 	return &query{values: values}, nil
 }
