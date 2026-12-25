@@ -891,5 +891,15 @@ func TestExpectedPolicyVersion(t *testing.T) {
 	}
 	f.must(f.s.DeletePolicy(f.ctx, f.op, id, new(int64(4))))
 	f.code(f.s.DeletePolicy(f.ctx, f.op, id, new(int64(0))), domain.CodeNotFound)
-	f.must(put(usd(nil), 0))
+	// Numbers never repeat, so no old version matches a policy that was made again.
+	for want := int64(5); want <= 6; want++ {
+		f.must(put(usd(nil), 0))
+		p, err := f.s.GetPolicy(f.ctx, f.op, id)
+		f.must(err)
+		if p.Version != want {
+			t.Errorf("version %d after a deletion, want %d", p.Version, want)
+		}
+		conflict(put(usd(nil), 1), want)
+		f.must(f.s.DeletePolicy(f.ctx, f.op, id, &want))
+	}
 }

@@ -202,9 +202,14 @@ func TestRealServicesGiveNoFindings(t *testing.T) {
 	ok(err)
 	_, err = agents.PutPolicy(ctx, op, bot.ID(), short, nil)
 	ok(err)
-	ok(agents.DeletePolicy(ctx, op, child.ID(), nil))
 	_, err = agents.PutPolicy(ctx, op, child.ID(), short, nil)
 	ok(err)
+	ok(agents.DeletePolicy(ctx, op, child.ID(), nil))
+	again, err := agents.PutPolicy(ctx, op, child.ID(), short, nil)
+	ok(err)
+	if again.Version != 3 {
+		t.Errorf("version %d after create, change, delete and create, want 3", again.Version)
+	}
 	ok(agents.DeletePolicy(ctx, op, hurried.ID(), nil))
 	hooks := webhook.New(db, webhook.Options{})
 	endpoint, err := hooks.CreateEndpoint(ctx, op, domain.CreateWebhook{URL: "https://example.com/token"})

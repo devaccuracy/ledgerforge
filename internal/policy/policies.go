@@ -126,11 +126,19 @@ func savePolicy(ctx context.Context, tx pgx.Tx, a domain.Actor, target node, anc
 	if err != nil {
 		return out, err
 	}
+	if target.Policy == nil {
+		// Go on after a deleted policy, so that a version never stands for two policies.
+		if err := tx.QueryRow(ctx, `SELECT 1 + COALESCE(max((payload->>'version')::bigint), 0) FROM lf.events
+			WHERE workspace_id = $1 AND subject_type = 'policy' AND subject_id = $2 AND type = $3`,
+			a.WorkspaceID, out.PrincipalID, store.EventPolicyDeleted).Scan(&out.Version); err != nil {
+			return out, err
+		}
+	}
 	err = tx.QueryRow(ctx, `INSERT INTO lf.policies (principal_id, workspace_id, version, document, updated_by, updated_at)
-		VALUES ($1, $2, 1, $3::text::jsonb, $4, $5)
+		VALUES ($1, $2, $6, $3::text::jsonb, $4, $5)
 		ON CONFLICT (principal_id) DO UPDATE SET version = lf.policies.version + 1, document = EXCLUDED.document,
 			updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at
-		RETURNING version`, out.PrincipalID, a.WorkspaceID, body, out.UpdatedBy, out.UpdatedAt).Scan(&out.Version)
+		RETURNING version`, out.PrincipalID, a.WorkspaceID, body, out.UpdatedBy, out.UpdatedAt, out.Version).Scan(&out.Version)
 	if err != nil {
 		return out, err
 	}
