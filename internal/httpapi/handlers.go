@@ -120,9 +120,12 @@ func (s *server) getLedger(c *call) error {
 }
 
 func (s *server) createAccount(c *call) error {
-	return create(c, func(in domain.CreateAccount) (domain.Account, error) {
-		return s.Ledger.CreateAccount(c.ctx, c.actor, in)
-	})
+	var in domain.CreateAccount
+	if err := c.accountBody(&in); err != nil {
+		return err
+	}
+	out, err := s.Ledger.CreateAccount(c.ctx, c.actor, in)
+	return send(c, http.StatusCreated, out, err)
 }
 
 func (s *server) listAccounts(c *call) error {
@@ -144,7 +147,7 @@ func (s *server) getAccount(c *call) error {
 
 func (s *server) updateAccount(c *call) error {
 	var in domain.UpdateAccount
-	if err := c.body(&in); err != nil {
+	if err := c.accountBody(&in); err != nil {
 		return err
 	}
 	out, err := s.Ledger.UpdateAccount(c.ctx, c.actor, c.id(), in)

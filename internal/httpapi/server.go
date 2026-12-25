@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"math"
@@ -115,6 +116,29 @@ func (c *call) body(dst any) error {
 		return err
 	}
 	return strictjson.Decode(data, dst)
+}
+
+// accountBody is body for an account. A null floor decodes like an absent one, so a caller who
+// means "no floor" would get a success that did nothing.
+func (c *call) accountBody(dst any) error {
+	if err := c.noQuery(); err != nil {
+		return err
+	}
+	data, err := readBody(c.w, c.r)
+	if err != nil {
+		return err
+	}
+	if err := strictjson.Decode(data, dst); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return domain.Invalid("the input is not valid JSON")
+	}
+	if string(fields["floor"]) == "null" {
+		return domain.Invalid(`floor must not be null: send "unbounded": true to remove the floor, or leave floor out`).With("field", "floor")
+	}
+	return nil
 }
 
 // optionalBody also accepts no body at all.
