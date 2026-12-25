@@ -241,7 +241,7 @@ type AuditStatus struct {
 	Unsealed       int64       `json:"unsealed"`
 	OldestUnsealed *time.Time  `json:"oldest_unsealed,omitempty"`
 	LastCheckpoint *Checkpoint `json:"last_checkpoint,omitempty"`
-	// SealingStopped says why this server refuses to seal the workspace, if it does.
+	// SealingStopped says why the sealer refuses to seal the workspace, if it does.
 	SealingStopped string `json:"sealing_stopped,omitempty"`
 	SigningKeyID   string `json:"signing_key_id,omitempty"`
 	PublicKey      string `json:"public_key,omitempty"` // base64 Ed25519
@@ -266,8 +266,11 @@ type AuditReport struct {
 	// Signed and Unsigned count the checkpoints with and without a signature.
 	Signed   int64 `json:"checkpoints_signed"`
 	Unsigned int64 `json:"checkpoints_unsigned"`
-	Pending  int64 `json:"pending"`
-	Anchored bool  `json:"anchored"`
+	// SignedFromSeq is the first event under a signature, or 0. No signature covers the events
+	// before it, so only a checkpoint kept elsewhere shows whether they were rewritten.
+	SignedFromSeq int64 `json:"signed_from_seq"`
+	Pending       int64 `json:"pending"`
+	Anchored      bool  `json:"anchored"`
 	// AnchoredSeq is the newest event covered by an anchor checkpoint that matched. Without a
 	// newer anchor, nothing outside the database vouches for later events.
 	AnchoredSeq int64     `json:"anchored_seq"`

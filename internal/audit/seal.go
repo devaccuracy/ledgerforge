@@ -31,6 +31,10 @@ func (s *Service) Seal(ctx context.Context, batch int) (int, error) {
 		batch = defaultBatch
 	}
 	batch = min(batch, maxBatch)
+	announce, err := s.start(ctx)
+	if err != nil {
+		return 0, err
+	}
 	total := 0
 	failed := map[string]bool{}
 	var failures []error
@@ -40,6 +44,8 @@ func (s *Service) Seal(ctx context.Context, batch int) (int, error) {
 		if err != nil {
 			return total, errors.Join(append(failures, err)...)
 		}
+		queue = append(queue, announce...)
+		announce = nil
 		for _, ws := range queue {
 			if failed[ws] {
 				continue
@@ -57,6 +63,57 @@ func (s *Service) Seal(ctx context.Context, batch int) (int, error) {
 		}
 	}
 	return total, errors.Join(failures...)
+}
+
+// start runs once in each process that seals. It learns every chain head, so a change is noticed
+// even in a workspace that is quiet at the time. Restarting is how an operator accepts a change,
+// so it also ends earlier stops; a sealer that is still running will record its own again.
+// It returns the workspaces whose newest checkpoint is unsigned although there is a key now.
+func (s *Service) start(ctx context.Context) (announce []string, err error) {
+	s.memory.Lock()
+	defer s.memory.Unlock()
+	if s.memory.started {
+		return nil, nil
+	}
+	heads := map[string]chainHead{}
+	var resumed []string
+	err = s.db.InSystem(ctx, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `DELETE FROM lf.sealing_stops RETURNING workspace_id`)
+		if err != nil {
+			return err
+		}
+		if resumed, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+			return err
+		}
+		if rows, err = tx.Query(ctx, `SELECT workspace_id, seq, hash FROM lf.chain_heads`); err != nil {
+			return err
+		}
+		var ws string
+		var seq int64
+		var hash []byte
+		if _, err = pgx.ForEachRow(rows, []any{&ws, &seq, &hash}, func() error {
+			h := chainHead{seq: seq}
+			copy(h.hash[:], hash)
+			heads[ws] = h
+			return nil
+		}); err != nil || s.signer == nil {
+			return err
+		}
+		if rows, err = tx.Query(ctx, `SELECT h.workspace_id FROM lf.chain_heads h
+			JOIN lf.checkpoints c ON c.workspace_id = h.workspace_id AND c.to_seq = h.seq WHERE c.signature IS NULL`); err != nil {
+			return err
+		}
+		announce, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("load the chain heads: %w", err)
+	}
+	for _, ws := range resumed {
+		slog.Warn("sealing resumes after a restart, on a chain that had changed", "workspace", ws)
+	}
+	s.memory.heads, s.memory.reported, s.memory.started = heads, map[string]bool{}, true
+	return announce, nil
 }
 
 // unsealed lists the workspaces with unsealed events. It jumps from one to the next in the
@@ -83,12 +140,13 @@ type chainHead struct {
 	hash proof.Hash
 }
 
-// memory holds the last chain head this process saw in each workspace. A database whose chain
+// memory holds the newest chain head this process saw in each workspace. A database whose chain
 // went backwards or changed below that point was rewritten or restored, and sealing on top
 // would sign the result. This protects a running process only: a restart forgets it, and then
-// nothing but an anchor kept outside the database can tell.
+// nothing but a checkpoint kept outside the database can tell.
 type memory struct {
 	sync.Mutex
+	started  bool
 	heads    map[string]chainHead
 	reported map[string]bool
 }
@@ -103,9 +161,6 @@ func (m *memory) get(ws string) chainHead {
 func (m *memory) advance(ws string, h chainHead) {
 	m.Lock()
 	defer m.Unlock()
-	if m.heads == nil {
-		m.heads, m.reported = map[string]chainHead{}, map[string]bool{}
-	}
 	if h.seq > m.heads[ws].seq {
 		m.heads[ws] = h
 	}
@@ -123,9 +178,8 @@ func (m *memory) firstReport(ws string) bool {
 	return true
 }
 
-// checkHead compares the stored chain with memory and returns what is wrong, or "".
-func (s *Service) checkHead(ctx context.Context, tx pgx.Tx, ws string, stored chainHead) (string, error) {
-	known := s.memory.get(ws)
+// checkHead compares the stored chain with a head seen earlier and returns what is wrong, or "".
+func checkHead(ctx context.Context, tx pgx.Tx, ws string, known, stored chainHead) (string, error) {
 	if known.seq == 0 {
 		return "", nil
 	}
@@ -149,6 +203,15 @@ func (s *Service) checkHead(ctx context.Context, tx pgx.Tx, ws string, stored ch
 	return "", nil
 }
 
+// readStop returns why some sealer refuses to seal the workspace, or "".
+func readStop(ctx context.Context, tx pgx.Tx, ws string) (problem string, err error) {
+	err = tx.QueryRow(ctx, `SELECT problem FROM lf.sealing_stops WHERE workspace_id = $1`, ws).Scan(&problem)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return problem, err
+}
+
 func readHead(ctx context.Context, tx pgx.Tx, ws string) (chainHead, error) {
 	var h chainHead
 	var hash []byte
@@ -162,9 +225,28 @@ func readHead(ctx context.Context, tx pgx.Tx, ws string) (chainHead, error) {
 	return h, err
 }
 
+// announceSigning journals that signatures begin, if the newest checkpoint has none and this
+// server has a key. The next checkpoint, made in the same transaction, is signed.
+func (s *Service) announceSigning(ctx context.Context, tx pgx.Tx, ws string, head chainHead) error {
+	if s.signer == nil || head.seq == 0 {
+		return nil
+	}
+	var unsigned bool
+	err := tx.QueryRow(ctx, `SELECT signature IS NULL FROM lf.checkpoints WHERE workspace_id = $1 AND to_seq = $2`, ws, head.seq).Scan(&unsigned)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && !unsigned {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	slog.Info("signing starts; no signature covers earlier events", "workspace", ws, "unsigned_to_seq", head.seq)
+	_, err = store.Append(ctx, tx, ws, store.EventSigningStarted, ws, "system", map[string]any{"key_id": s.signer.KeyID(), "unsigned_to_seq": head.seq})
+	return err
+}
+
 // sealBatch seals the oldest unsealed events of one workspace. "Unsealed" is a property of the
-// row and not a position, so an event that commits late with an older id is simply picked up
-// by a later batch.
+// row and not a position, so an event that commits late with a lower position is simply picked
+// up by a later batch.
 func (s *Service) sealBatch(ctx context.Context, ws string, batch int) (sealed int, err error) {
 	var head chainHead
 	var stopped string
@@ -183,12 +265,22 @@ func (s *Service) sealBatch(ctx context.Context, ws string, batch int) (sealed i
 		if err != nil {
 			return err
 		}
-		if stopped, err = s.checkHead(ctx, tx, ws, head); err != nil || stopped != "" {
+		if stopped, err = checkHead(ctx, tx, ws, s.memory.get(ws), head); err != nil {
+			return err
+		}
+		if stopped != "" {
+			_, err := tx.Exec(ctx, `INSERT INTO lf.sealing_stops (workspace_id, problem) VALUES ($1, $2) ON CONFLICT DO NOTHING`, ws, stopped)
+			return err
+		}
+		if stopped, err = readStop(ctx, tx, ws); err != nil || stopped != "" {
+			return err
+		}
+		if err := s.announceSigning(ctx, tx, ws, head); err != nil {
 			return err
 		}
 		seq, prev := head.seq, head.hash
 		rows, err := tx.Query(ctx, `SELECT `+eventColumns+` FROM lf.events
-			WHERE workspace_id = $1 AND seq IS NULL ORDER BY id LIMIT $2`, ws, batch)
+			WHERE workspace_id = $1 AND seq IS NULL ORDER BY pos LIMIT $2`, ws, batch)
 		if err != nil {
 			return err
 		}

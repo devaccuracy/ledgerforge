@@ -48,7 +48,10 @@ func newFixture(t testing.TB, db *store.DB, s *proof.Signer) *fixture {
 	}
 	// storetest inserts rows only; the services would have journaled them.
 	err := db.InWorkspace(ctx, ws, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT 'agent.created', id, json_build_object('id', id, 'kind', kind, 'name', name, 'root_id', root_id, 'depth', depth,
+		rows, err := tx.Query(ctx, `SELECT 'workspace.created', id, json_build_object('id', id, 'name', name, 'metadata', metadata, 'created_at', created_at)::text FROM lf.workspaces WHERE id = $1
+			UNION ALL SELECT 'asset.created', code, json_build_object('code', code, 'scale', scale, 'created_at', created_at)::text FROM lf.assets WHERE workspace_id = $1
+			UNION ALL SELECT 'ledger.created', id, json_build_object('id', id, 'name', name, 'created_at', created_at)::text FROM lf.ledgers WHERE workspace_id = $1
+			UNION ALL SELECT 'agent.created', id, json_build_object('id', id, 'kind', kind, 'name', name, 'root_id', root_id, 'depth', depth,
 				'scopes', scopes, 'status', status, 'metadata', metadata, 'created_at', created_at)::text FROM lf.principals WHERE workspace_id = $1
 			UNION ALL SELECT 'account.created', id, json_build_object('id', id, 'ledger_id', ledger_id, 'asset', asset, 'name', name, 'kind', kind, 'status', status,
 				'floor', floor::text, 'metadata', metadata, 'created_at', created_at)::text FROM lf.accounts WHERE workspace_id = $1`, ws)

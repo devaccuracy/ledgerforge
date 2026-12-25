@@ -2,6 +2,7 @@ package audit
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
@@ -246,13 +247,10 @@ func TestKeyRotation(t *testing.T) {
 	f.svc = New(f.db, old)
 	f.post()
 	f.seal(0)
-	if r := f.verify(); len(r.Findings) != 1 || r.Findings[0].Kind != "checkpoint_unsigned" || r.Signed != 1 || r.Unsigned != 1 {
-		t.Errorf("signing switched on without LF_UNSIGNED_BEFORE: %+v", r)
+	if r := f.clean("signing switched on"); r.Signed != 1 || r.Unsigned != 1 || r.SignedFromSeq != seeded+2 {
+		t.Errorf("%+v", r)
 	}
-	f.svc.AllowUnsignedBefore(f.checkpoints()[0].CreatedAt)
-	f.clean("signing switched on")
 	f.svc = New(f.db, fresh)
-	f.svc.AllowUnsignedBefore(f.checkpoints()[0].CreatedAt)
 	f.post()
 	f.seal(0)
 	if r := f.verify(); len(r.Findings) != 1 || r.Findings[0].Kind != "checkpoint_key" || r.Findings[0].Actual != old.KeyID() {
@@ -273,8 +271,9 @@ func TestFindingsAreCapped(t *testing.T) {
 	}
 }
 
-// seeded is the number of events newFixture writes: three principals and two accounts.
-const seeded = 5
+// seeded is the number of events newFixture writes: the workspace, two assets, three
+// principals, two ledgers and two accounts.
+const seeded = 10
 
 // assertChain checks the stored chain without going through Verify.
 func assertChain(t *testing.T, f *fixture, want int64) {
@@ -293,7 +292,7 @@ func assertChain(t *testing.T, f *fixture, want int64) {
 }
 
 func (f *fixture) append(tx pgx.Tx, n int) error {
-	_, err := store.Append(ctx, tx, f.ws, store.EventLedgerCreated, fmt.Sprintf("led_%d", n), "operator", map[string]int{"n": n})
+	_, err := store.Append(ctx, tx, f.ws, "test.event", fmt.Sprintf("led_%d", n), "operator", map[string]int{"n": n})
 	return err
 }
 
@@ -634,13 +633,183 @@ func TestMoneyMovedOnOpenHoldsIsFound(t *testing.T) {
 }
 
 func TestStrippedSignaturesAreFound(t *testing.T) {
-	f := newFixture(t, storetest.New(t), signer(t, 1))
-	f.everyKind()
-	f.seal(4)
-	f.tamper(`UPDATE lf.checkpoints SET signature = NULL, key_id = NULL WHERE workspace_id = $1`, f.ws)
-	r := f.verify()
-	if r.OK || r.Findings[0].Kind != "checkpoint_unsigned" || int64(len(r.Findings)) != r.Checkpoints {
+	db := storetest.New(t)
+	for name, where := range map[string]string{"all": "true", "the newest": "to_seq = (SELECT seq FROM lf.chain_heads WHERE workspace_id = $1)", "the first": "from_seq = 1"} {
+		f := newFixture(t, db, signer(t, 1))
+		f.everyKind()
+		f.seal(4)
+		f.clean(name)
+		f.tamper(`UPDATE lf.checkpoints SET signature = NULL, key_id = NULL WHERE workspace_id = $1 AND `+where, f.ws)
+		if r := f.verify(); r.OK || r.Findings[0].Kind != "checkpoint_unsigned" {
+			t.Errorf("%s: %+v", name, r)
+		}
+	}
+}
+
+// Backdating does not help: only the position in the chain counts.
+func TestSigningStartsInTheChain(t *testing.T) {
+	f := newFixture(t, storetest.New(t), nil)
+	f.seal(0)
+	f.svc = New(f.db, signer(t, 1))
+	if r := f.verify(); len(r.Findings) != 1 || r.Findings[0].Kind != "checkpoint_unsigned" {
+		t.Errorf("a server with a key whose sealer has not run: %+v", r)
+	}
+	// Nothing happens in the workspace, and still the first run signs its chain.
+	if n := f.seal(0); n != 1 {
+		t.Errorf("sealed %d events", n)
+	}
+	if n := f.seal(0); n != 0 {
+		t.Errorf("sealed %d events more", n)
+	}
+	page, err := f.svc.ListEvents(ctx, f.auditor, domain.EventFilter{Type: "audit.signing_started"})
+	if err != nil || len(page.Data) != 1 || page.Data[0].SubjectID != f.ws {
+		t.Fatalf("%+v, %v", page.Data, err)
+	}
+	if r := f.clean("signing started"); r.SignedFromSeq != seeded+1 {
 		t.Errorf("%+v", r)
+	}
+	f.post()
+	if n := f.seal(0); n != 1 {
+		t.Errorf("sealed %d events, want no second announcement", n)
+	}
+}
+
+func TestStatusIsQuietWhileSealing(t *testing.T) {
+	f := newFixture(t, storetest.New(t), nil)
+	f.seal(0)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if st, err := f.svc.Status(ctx, f.auditor); err != nil || st.SealingStopped != "" {
+					t.Errorf("status of an intact chain: %q, %v", st.SealingStopped, err)
+					return
+				}
+			}
+		})
+	}
+	for range 150 {
+		f.post()
+		f.seal(0)
+	}
+	close(stop)
+	wg.Wait()
+}
+
+func TestOneVerificationPerWorkspace(t *testing.T) {
+	db := storetest.New(t)
+	a, b, c := newFixture(t, db, nil), newFixture(t, db, nil), newFixture(t, db, nil)
+	// Holding a lock on a table that Verify reads keeps the first two running.
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `LOCK TABLE lf.entries IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	b.svc, c.svc = a.svc, a.svc
+	var wg sync.WaitGroup
+	refused := func(f *fixture) bool {
+		short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+		defer cancel()
+		_, err := a.svc.Verify(short, f.auditor, nil)
+		return domain.IsCode(err, domain.CodeRateLimited)
+	}
+	for _, f := range []*fixture{a, b} {
+		wg.Go(func() {
+			if _, err := a.svc.Verify(ctx, f.auditor, nil); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	time.Sleep(100 * time.Millisecond)
+	if !refused(a) || !refused(c) {
+		t.Error("a second verification of a workspace, or a third in the process, was accepted")
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wg.Wait()
+	a.clean("afterwards")
+	c.clean("afterwards")
+}
+
+func TestOrderDoesNotDependOnClocks(t *testing.T) {
+	f := newFixture(t, storetest.New(t), nil)
+	for _, name := range []string{"first", "second"} {
+		err := f.db.InWorkspace(ctx, f.ws, func(tx pgx.Tx) error {
+			var payload string
+			if err := tx.QueryRow(ctx, `UPDATE lf.accounts SET name = $2 WHERE id = $1 RETURNING json_build_object('id', id, 'ledger_id', ledger_id, 'asset', asset,
+				'name', name, 'kind', kind, 'status', status, 'floor', floor::text, 'created_at', created_at)::text`, f.dst, name).Scan(&payload); err != nil {
+				return err
+			}
+			_, err := store.Append(ctx, tx, f.ws, store.EventAccountUpdated, f.dst, "x", json.RawMessage(payload))
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The second change came from a server whose clock is behind.
+	f.tamper(`UPDATE lf.events SET id = 'evt_00000000000000000000000001' WHERE payload->>'name' = 'second' AND workspace_id = $1`, f.ws)
+	f.clean("not sealed")
+	f.seal(0)
+	f.clean("sealed")
+}
+
+func TestStoppedStateIsShared(t *testing.T) {
+	db := storetest.New(t)
+	f := newFixture(t, db, signer(t, 1))
+	f.seal(0)
+	// This sealer started after the last event and has never sealed this workspace itself.
+	quiet, apiOnly := New(db, signer(t, 1)), New(db, signer(t, 1))
+	if _, err := quiet.Seal(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	f.tamper(`DELETE FROM lf.checkpoints WHERE workspace_id = $1`, f.ws)
+	f.tamper(`DELETE FROM lf.chain_heads WHERE workspace_id = $1`, f.ws)
+	f.tamper(`UPDATE lf.events SET seq = NULL, hash = NULL, prev_hash = NULL WHERE workspace_id = $1`, f.ws)
+	if n, err := quiet.Seal(ctx, 0); n != 0 || err != nil {
+		t.Errorf("sealed %d events over a rewritten chain, %v", n, err)
+	}
+	stopped := func() string {
+		st, err := apiOnly.Status(ctx, f.auditor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.SealingStopped
+	}
+	if !strings.Contains(stopped(), "went back") {
+		t.Errorf("a server without workers says %q", stopped())
+	}
+	if n, err := New(db, signer(t, 1)).Seal(ctx, 0); n == 0 || err != nil { // a restart accepts the change
+		t.Errorf("sealed %d, %v", n, err)
+	}
+	if stopped() != "" {
+		t.Errorf("after a restart: %q", stopped())
+	}
+}
+
+// The time must grow with the number of captures, not with its square.
+func TestManyCapturesOfOneHold(t *testing.T) {
+	f := newFixture(t, storetest.New(t), nil)
+	hold := f.write(spec{held: true, events: []string{"transfer.held"}})
+	const n = 8000
+	f.tamper(`INSERT INTO lf.events (id, workspace_id, type, subject_type, subject_id, actor_id, payload, occurred_at)
+		SELECT 'evt_' || lpad(i::text, 26, '0'), $1, 'transfer.captured', 'transfer', $2, 'x',
+			(SELECT payload FROM lf.events WHERE subject_id = $2 LIMIT 1), now() + i * interval '1 microsecond' FROM generate_series(1, $3::int) i`, f.ws, hold.ID, n)
+	f.tamper(`INSERT INTO lf.entries (workspace_id, transfer_id, leg_no, account_id, bucket, side, amount, effective_at)
+		SELECT $1, $2, 0, $3, 'held', s, a, now() + i * interval '1 microsecond' FROM generate_series(1, $4::int) i, unnest(ARRAY['debit','credit']) s, unnest(ARRAY[1,-1]) a`, f.ws, hold.ID, f.src, n)
+	start := time.Now()
+	f.verify()
+	if took := time.Since(start); took > 3*time.Second {
+		t.Errorf("verifying a hold with %d captures took %v", n, took)
 	}
 }
 

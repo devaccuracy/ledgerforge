@@ -3,8 +3,13 @@ package audit_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/devaccuracy/ledgerforge/v2/internal/audit"
 	"github.com/devaccuracy/ledgerforge/v2/internal/domain"
@@ -12,6 +17,7 @@ import (
 	"github.com/devaccuracy/ledgerforge/v2/internal/policy"
 	"github.com/devaccuracy/ledgerforge/v2/internal/store"
 	"github.com/devaccuracy/ledgerforge/v2/internal/store/storetest"
+	"github.com/devaccuracy/ledgerforge/v2/internal/webhook"
 )
 
 // Verify knows how the services write, so every path through the real ones must be clean.
@@ -200,6 +206,11 @@ func TestRealServicesGiveNoFindings(t *testing.T) {
 	_, err = agents.PutPolicy(ctx, op, child.ID(), short)
 	ok(err)
 	ok(agents.DeletePolicy(ctx, op, hurried.ID()))
+	hooks := webhook.New(db, webhook.Options{})
+	endpoint, err := hooks.CreateEndpoint(ctx, op, domain.CreateWebhook{URL: "https://example.com/token"})
+	ok(err)
+	_, err = hooks.SetEndpointEnabled(ctx, op, endpoint.ID, false)
+	ok(err)
 	key, err := agents.CreateKey(ctx, op, bot.ID(), domain.CreateKey{Name: "k", ExpiresAt: new(time.Now().Add(time.Hour))})
 	ok(err)
 	_, err = agents.Authenticate(ctx, key.Secret)
@@ -244,6 +255,9 @@ func TestRealServicesGiveNoFindings(t *testing.T) {
 	ok(err)
 	check("resumed")
 
+	auditor = audit.New(db, nil) // nothing below may depend on what the first one remembers
+	check("restarted")
+
 	statuses := map[string]bool{}
 	page, err := money.ListTransfers(ctx, ann, domain.TransferFilter{ListOptions: domain.ListOptions{Limit: 100}})
 	ok(err)
@@ -254,5 +268,136 @@ func TestRealServicesGiveNoFindings(t *testing.T) {
 		if !statuses[s] {
 			t.Errorf("no transfer ended %s", s)
 		}
+	}
+}
+
+// Everything here was once possible without Verify noticing. Each change is undone before the next.
+func TestTamperingWithRealData(t *testing.T) {
+	ctx, db := context.Background(), storetest.New(t)
+	agents := policy.New(db)
+	money := ledger.New(db, agents)
+	agents.UseSettler(money)
+	hooks := webhook.New(db, webhook.Options{})
+	auditor := audit.New(db, nil)
+	ok := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	w, err := agents.CreateWorkspace(ctx, domain.Actor{Operator: true}, "Test", nil)
+	ok(err)
+	op := domain.Actor{Operator: true, WorkspaceID: w.ID}
+	_, err = money.PutAsset(ctx, op, "USD", 2)
+	ok(err)
+	l, err := money.CreateLedger(ctx, op, domain.CreateLedger{Name: "Main"})
+	ok(err)
+	var accounts []string
+	for _, code := range []string{"bank", "shop", "fees"} {
+		a, err := money.CreateAccount(ctx, op, domain.CreateAccount{LedgerID: l.ID, Asset: "USD", Name: code, Code: code, Unbounded: code == "bank"})
+		ok(err)
+		accounts = append(accounts, a.ID)
+	}
+	amount := func(n int64) *domain.Amount { return new(domain.NewAmount(n)) }
+	doc := domain.PolicyDocument{Rules: []domain.Rule{{Asset: "USD", DailyLimit: amount(100_000), ApprovalAbove: amount(100)}}}
+	p, err := agents.CreatePrincipal(ctx, op, domain.CreatePrincipal{Kind: domain.PrincipalAgent, Name: "bot",
+		Scopes: []string{domain.ScopeTransfersRead, domain.ScopeTransfersWrite}, Policy: &doc})
+	ok(err)
+	bot := domain.Actor{WorkspaceID: w.ID, Principal: p}
+	ben, err := agents.ActAsHuman(ctx, op, "ben", "Ben", []string{domain.ScopeApprovalsRead, domain.ScopeApprovalsDecide})
+	ok(err)
+	keys := make([]domain.APIKey, 2)
+	for i := range keys {
+		keys[i], err = agents.CreateKey(ctx, op, p.ID, domain.CreateKey{Name: "k"})
+		ok(err)
+	}
+	_, err = hooks.CreateEndpoint(ctx, op, domain.CreateWebhook{URL: "https://example.com/token", EventTypes: []string{"transfer.posted"}})
+	ok(err)
+
+	leg := func(to string, n int64) domain.LegInput {
+		return domain.LegInput{Source: accounts[0], Destination: to, Asset: "USD", Amount: domain.NewAmount(n)}
+	}
+	hold, _, err := money.CreateTransfer(ctx, bot, domain.CreateTransfer{Reference: "hold", Mode: domain.ModeHold, Legs: []domain.LegInput{leg(accounts[1], 40), leg(accounts[2], 40)}})
+	ok(err)
+	for i := range 2 {
+		_, err = money.CaptureTransfer(ctx, bot, hold.ID, domain.CaptureTransfer{Reference: []string{"first", "second"}[i], KeepOpen: i == 0, Legs: []domain.LegAmount{{Leg: i, Amount: domain.NewAmount(30)}}})
+		ok(err)
+	}
+	waiting, _, err := money.CreateTransfer(ctx, bot, domain.CreateTransfer{Reference: "big", Legs: []domain.LegInput{leg(accounts[1], 200)}})
+	ok(err)
+	_, err = agents.DecideApproval(ctx, ben, waiting.ApprovalID, domain.DecideApproval{Approve: true})
+	ok(err)
+	for {
+		n, err := auditor.Seal(ctx, 0)
+		ok(err)
+		if n == 0 {
+			break
+		}
+	}
+	verify := func() []domain.Finding {
+		t.Helper()
+		r, err := auditor.Verify(ctx, op, nil)
+		ok(err)
+		return r.Findings
+	}
+	if f := verify(); len(f) > 0 {
+		t.Fatalf("before tampering: %+v", f)
+	}
+
+	raw := func(statements ...string) {
+		t.Helper()
+		ok(pgx.BeginFunc(ctx, db.Pool, func(tx pgx.Tx) error {
+			for _, sql := range append([]string{`SET LOCAL session_replication_role = replica`}, statements...) {
+				if tag, err := tx.Exec(ctx, sql); err != nil || tag.Update() && tag.RowsAffected() == 0 {
+					return fmt.Errorf("%s: %v %w", sql, tag, err)
+				}
+			}
+			return nil
+		}))
+	}
+	for _, c := range []struct{ name, table, sql, kind string }{
+		{"key secret replaced", "api_keys", `UPDATE lf.api_keys SET secret_hash = (SELECT secret_hash FROM lf.api_keys WHERE id = '` + keys[1].ID + `') WHERE id = '` + keys[0].ID + `'`, "key_event"},
+		{"capture reference deleted", "captures", `DELETE FROM lf.captures WHERE reference = 'first'`, "capture"},
+		{"capture reference changed", "captures", `UPDATE lf.captures SET reference = 'x' WHERE reference = 'first'`, "capture"},
+		{"capture reference invented", "captures", `INSERT INTO lf.captures SELECT workspace_id, transfer_id, 'third', fingerprint, created_at FROM lf.captures LIMIT 1`, "capture"},
+		{"capture of a missing transfer", "captures", `INSERT INTO lf.captures SELECT workspace_id, 'trf_none', 'third', fingerprint, created_at FROM lf.captures LIMIT 1`, "capture"},
+		{"asset scale", "assets", `UPDATE lf.assets SET scale = 0`, "asset_event"},
+		{"asset invented", "assets", `INSERT INTO lf.assets SELECT workspace_id, 'EUR', scale, created_at FROM lf.assets`, "asset_event"},
+		{"ledger renamed", "ledgers", `UPDATE lf.ledgers SET name = 'x'`, "ledger_event"},
+		{"workspace renamed", "workspaces", `UPDATE lf.workspaces SET name = 'x'`, "workspace_event"},
+		{"endpoint URL", "webhook_endpoints", `UPDATE lf.webhook_endpoints SET url = 'https://example.com/other'`, "webhook_event"},
+		{"endpoint secret", "webhook_endpoints", `UPDATE lf.webhook_endpoints SET secret = 'whsec_x'`, "webhook_event"},
+		{"endpoint types", "webhook_endpoints", `UPDATE lf.webhook_endpoints SET event_types = '{}'`, "webhook_event"},
+		{"endpoint disabled", "webhook_endpoints", `UPDATE lf.webhook_endpoints SET enabled = false`, "webhook_event"},
+		{"endpoint deleted", "webhook_endpoints", `DELETE FROM lf.webhook_endpoints`, "webhook_event"},
+		{"capture times swapped between legs", "entries", `UPDATE lf.entries e SET effective_at = (SELECT max(effective_at) FROM lf.entries o WHERE o.transfer_id = e.transfer_id AND o.bucket = 'posted' AND o.leg_no = 1 - e.leg_no)
+			WHERE transfer_id = '` + hold.ID + `' AND bucket = 'posted'`, "entry_time"},
+		{"approved posting moved to the request", "entries", `UPDATE lf.entries e SET effective_at = t.effective_at FROM lf.transfers t WHERE t.id = e.transfer_id AND t.reference = 'big'`, "entry_time"},
+		{"budget reset", "policy_usage", `UPDATE lf.policy_usage SET used = 0, transfers = 0`, "budget"},
+		{"budget count", "policy_usage", `UPDATE lf.policy_usage SET transfers = 0 WHERE window_kind = 'hour'`, "budget"},
+		{"budget window deleted", "policy_usage", `DELETE FROM lf.policy_usage WHERE window_kind = 'day'`, "budget"},
+		{"charge lowered", "admission_charges", `UPDATE lf.admission_charges SET amount = amount - 1`, "charge"},
+		{"charge released", "admission_charges", `UPDATE lf.admission_charges SET released = released + 1`, "charge"},
+	} {
+		raw(`CREATE TABLE public.saved AS SELECT * FROM lf.`+c.table, c.sql)
+		found := verify()
+		if !slices.ContainsFunc(found, func(f domain.Finding) bool { return f.Kind == c.kind }) {
+			t.Errorf("%s: no %s finding: %+v", c.name, c.kind, found)
+		}
+		for _, f := range found {
+			if strings.Contains(f.Expected+f.Actual+f.Message, "whsec_") || strings.Contains(f.Expected+f.Actual+f.Message, "example.com") {
+				t.Errorf("%s: a finding reveals a secret: %+v", c.name, f)
+			}
+		}
+		raw(`DELETE FROM lf.`+c.table, `INSERT INTO lf.`+c.table+` OVERRIDING SYSTEM VALUE SELECT * FROM public.saved`, `DROP TABLE public.saved`)
+	}
+	if f := verify(); len(f) > 0 {
+		t.Fatalf("after restoring: %+v", f)
+	}
+	var leaked int
+	ok(db.Pool.QueryRow(ctx, `SELECT count(*) FROM lf.events e WHERE payload::text LIKE '%whsec_%' OR payload::text LIKE '%/token%'
+		OR EXISTS (SELECT 1 FROM lf.api_keys k WHERE payload::text LIKE '%' || encode(k.secret_hash, 'hex') || '%')`).Scan(&leaked))
+	if leaked > 0 {
+		t.Errorf("%d events reveal a secret", leaked)
 	}
 }

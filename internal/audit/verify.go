@@ -60,12 +60,18 @@ func (s *Service) Verify(ctx context.Context, a domain.Actor, anchor []domain.Ch
 	if err := a.Require(domain.ScopeAuditRead); err != nil {
 		return report, err
 	}
-	err := s.db.ReadWorkspace(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
+	release, err := s.verifying.take(a.WorkspaceID)
+	if err != nil {
+		return report, err
+	}
+	defer release()
+	err = s.db.ReadWorkspace(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
 		v := verifier{ctx: ctx, tx: tx, svc: s, ws: a.WorkspaceID, out: findings{list: []domain.Finding{}, byKind: map[string]int{}}}
 		report = domain.AuditReport{Anchored: len(anchor) > 0, CheckedAt: store.Now()}
 		// Every check reads whole tables. On tables without statistics, such as after an import,
 		// the planner may still pick nested loops, which take hours instead of seconds.
-		if _, err := tx.Exec(ctx, `SELECT set_config('enable_nestloop', 'off', true), set_config('work_mem', '64MB', true)`); err != nil {
+		if _, err := tx.Exec(ctx, `SELECT set_config('enable_nestloop', 'off', true), set_config('work_mem', '64MB', true),
+			set_config('cursor_tuple_fraction', '1', true)`); err != nil {
 			return err
 		}
 		err := tx.QueryRow(ctx, `SELECT
@@ -83,7 +89,7 @@ func (s *Service) Verify(ctx context.Context, a domain.Actor, anchor []domain.Ch
 				return err
 			}
 		}
-		report.Unsigned, report.AnchoredSeq = report.Checkpoints-report.Signed, v.anchored
+		report.Unsigned, report.SignedFromSeq, report.AnchoredSeq = report.Checkpoints-report.Signed, v.signedFrom, v.anchored
 		report.Findings, report.OK = v.out.result(), v.out.total == 0
 		return nil
 	})
@@ -101,6 +107,8 @@ type verifier struct {
 	out findings
 	// anchored is the newest seq covered by an anchor checkpoint that matched.
 	anchored int64
+	// signedFrom is the first seq under a signature.
+	signedFrom int64
 }
 
 // Each check selects only what is wrong: subject, expected, actual, message.
@@ -238,6 +246,31 @@ var moneyChecks = []struct{ kind, sql string }{
 		SELECT ad.id, coalesce(ad.transfer_id, 'a transfer'), 'none', 'the admission allowed a transfer that does not exist'
 		FROM lf.admissions ad WHERE ad.workspace_id = $1 AND ad.decision <> 'denied'
 		  AND NOT EXISTS (SELECT 1 FROM lf.transfers t WHERE t.id = ad.transfer_id)`},
+	{"capture", `
+		SELECT c.transfer_id, 'a transfer', 'none', 'capture ' || c.reference || ' belongs to a transfer that does not exist'
+		FROM lf.captures c WHERE c.workspace_id = $1 AND NOT EXISTS (SELECT 1 FROM lf.transfers t WHERE t.id = c.transfer_id) ORDER BY 1`},
+	// A charge is what the transfer needed, less what it gave back.
+	{"charge", `
+		WITH legs AS (SELECT transfer_id, asset, sum(amount) AS amount, sum(released) AS released
+			FROM lf.transfer_legs WHERE workspace_id = $1 GROUP BY 1, 2)
+		SELECT c.admission_id, coalesce(l.amount::text, 'no such leg') || ', released ' || coalesce(l.released, 0), c.amount || ', released ' || c.released,
+			'the ' || c.asset || ' charge to ' || c.principal_id || ' differs from the transfer it is for'
+		FROM lf.admission_charges c
+		LEFT JOIN lf.transfers t ON t.admission_id = c.admission_id AND t.workspace_id = $1
+		LEFT JOIN legs l ON l.transfer_id = t.id AND l.asset = c.asset
+		WHERE c.workspace_id = $1 AND (c.amount, c.released) IS DISTINCT FROM (l.amount, l.released) ORDER BY 1`},
+	// A transfer that released everything also gave back its place in the transfer count.
+	{"budget", `
+		WITH c AS (SELECT *, NOT bool_and(released = amount) OVER (PARTITION BY admission_id) AS counted
+				FROM lf.admission_charges WHERE workspace_id = $1),
+			want AS (SELECT c.principal_id, c.asset, w.kind, w.start, sum(c.amount - c.released) AS used, coalesce(sum(c.transfers) FILTER (WHERE c.counted), 0) AS transfers
+				FROM c CROSS JOIN LATERAL (VALUES ('hour', c.hour_start), ('day', c.day_start), ('lifetime', timestamptz 'epoch')) AS w(kind, start)
+				GROUP BY 1, 2, 3, 4),
+			got AS (SELECT principal_id, asset, window_kind AS kind, window_start AS start, used, transfers FROM lf.policy_usage WHERE workspace_id = $1)
+		SELECT principal_id, coalesce(want.used, 0) || ' in ' || coalesce(want.transfers, 0) || ' transfers', coalesce(got.used, 0) || ' in ' || coalesce(got.transfers, 0) || ' transfers',
+			'the used ' || asset || ' budget of the ' || kind || ' from ' || to_char(start AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') || ' differs from its charges'
+		FROM want FULL JOIN got USING (principal_id, asset, kind, start)
+		WHERE (coalesce(want.used, 0), coalesce(want.transfers, 0)) <> (coalesce(got.used, 0), coalesce(got.transfers, 0)) ORDER BY 1, 4`},
 	{"transfer_missing", `
 		SELECT e.subject_id, 'a transfer', 'none', 'event ' || e.id || ' (' || e.type || ') describes a transfer that does not exist'
 		FROM lf.events e WHERE e.workspace_id = $1 AND e.subject_type = 'transfer'
@@ -291,21 +324,29 @@ type transferFacts struct {
 	Metadata    json.RawMessage `json:"metadata"`
 	CreatedAt   time.Time       `json:"created_at"`
 	Legs        []domain.Leg    `json:"legs"`
+	// CaptureReference is in events only.
+	CaptureReference string `json:"capture_reference"`
 }
 
 type transferEvent struct {
-	id, typ    string
-	occurredAt time.Time
-	facts      transferFacts
+	subject, id, typ string
+	occurredAt       time.Time
+	facts            transferFacts
 }
 
-// Statuses only move forward, so the furthest event decides the status, and between captures
-// of one hold the one with the most captured. This does not depend on the order of event IDs,
-// which come from the clocks of different processes.
-var progress = map[string]int{
-	store.EventTransferScheduled: 1, store.EventTransferAwaiting: 2, store.EventTransferHeld: 3, store.EventTransferCaptured: 3,
-	store.EventTransferPosted: 4, store.EventTransferReleased: 4, store.EventTransferRejected: 4,
-	store.EventTransferExpired: 4, store.EventTransferFailed: 4,
+// Stages only move forward.
+const (
+	stageScheduled = iota + 1
+	stageWaiting
+	stageHeld
+	stageFinal
+)
+
+var stages = map[string]int{
+	store.EventTransferScheduled: stageScheduled, store.EventTransferAwaiting: stageWaiting,
+	store.EventTransferHeld: stageHeld, store.EventTransferCaptured: stageHeld,
+	store.EventTransferPosted: stageFinal, store.EventTransferReleased: stageFinal, store.EventTransferRejected: stageFinal,
+	store.EventTransferExpired: stageFinal, store.EventTransferFailed: stageFinal,
 }
 
 func (t transferFacts) captured() (sum domain.Amount) {
@@ -315,90 +356,149 @@ func (t transferFacts) captured() (sum domain.Amount) {
 	return sum
 }
 
-// entryGroup sums the entries of one transfer that share a bucket, side and effective time.
+// transferRows is what the tables hold about one transfer.
+type transferRows struct {
+	transferFacts
+	legNos   []int
+	entries  []entryGroup
+	captures []captureRow
+}
+
+// entryGroup sums the entries of one leg that share a bucket, side and effective time.
 type entryGroup struct {
+	Leg    int    `json:"l"`
 	Bucket string `json:"b"`
 	Side   string `json:"s"`
 	At     int64  `json:"t"` // microseconds
 	Total  string `json:"n"`
 }
 
+type captureRow struct {
+	Reference string `json:"r"`
+	At        int64  `json:"t"` // microseconds
+}
+
+// pager reads a query through a cursor, so that two ordered queries can be merged on the one
+// connection of the snapshot without holding either in memory.
+type pager[T any] struct {
+	v    *verifier
+	name string
+	scan pgx.RowToFunc[T]
+	page []T
+	done bool
+}
+
+const pageSize = 500
+
+func newPager[T any](v *verifier, name, sql string, scan pgx.RowToFunc[T]) (*pager[T], error) {
+	_, err := v.tx.Exec(v.ctx, `DECLARE `+name+` NO SCROLL CURSOR FOR `+sql, v.ws)
+	return &pager[T]{v: v, name: name, scan: scan}, err
+}
+
+// peek returns the next row without taking it, or nil at the end.
+func (p *pager[T]) peek() (*T, error) {
+	if len(p.page) == 0 && !p.done {
+		rows, err := p.v.tx.Query(p.v.ctx, `FETCH `+strconv.Itoa(pageSize)+` FROM `+p.name)
+		if err != nil {
+			return nil, err
+		}
+		if p.page, err = pgx.CollectRows(rows, p.scan); err != nil {
+			return nil, err
+		}
+		p.done = len(p.page) < pageSize
+	}
+	if len(p.page) == 0 {
+		return nil, nil
+	}
+	return &p.page[0], nil
+}
+
+func (p *pager[T]) take() { p.page = p.page[1:] }
+
 // transfers compares every transfer with its journaled events. The replay above cannot see a
 // change made consistently to a transfer, its entries and its accounts; the events can.
 func (v *verifier) transfers() error {
-	rows, err := v.tx.Query(v.ctx, `SELECT t.id, t.status, t.reference, t.kind, t.mode, coalesce(t.reverses_id, ''), t.description, t.initiated_by,
+	// The collation makes the database sort the way Go compares.
+	rows, err := newPager(v, "lf_transfers", `SELECT t.id, t.status, t.reference, t.kind, t.mode, coalesce(t.reverses_id, ''), t.description, t.initiated_by,
 			coalesce(t.admission_id, ''), coalesce(t.intent_hash, ''), coalesce(t.intent::text, 'null'), coalesce(t.failure_code, ''),
 			t.effective_at, t.execute_at, t.expires_at, t.settled_at, t.metadata::text, t.created_at,
-			coalesce(l.legs, '[]'), coalesce(n.entries, '[]'), coalesce(e.id, ''), coalesce(e.type, ''), e.occurred_at, coalesce(e.payload::text, '')
+			coalesce(l.legs, '[]'), coalesce(l.numbers, '{}'), coalesce(n.entries, '[]'), coalesce(c.captures, '[]')
 		FROM lf.transfers t
 		LEFT JOIN (SELECT transfer_id, json_agg(json_build_object('source', source_account_id, 'destination', destination_account_id, 'asset', asset,
-				'amount', amount::text, 'captured', captured::text, 'released', released::text) ORDER BY leg_no)::text AS legs
+				'amount', amount::text, 'captured', captured::text, 'released', released::text) ORDER BY leg_no)::text AS legs, array_agg(leg_no ORDER BY leg_no) AS numbers
 			FROM lf.transfer_legs WHERE workspace_id = $1 GROUP BY transfer_id) l ON l.transfer_id = t.id
-		LEFT JOIN (SELECT transfer_id, json_agg(json_build_object('b', bucket, 's', side, 't', (extract(epoch FROM effective_at) * 1000000)::bigint, 'n', total::text))::text AS entries
-			FROM (SELECT transfer_id, bucket, side, effective_at, sum(amount) AS total FROM lf.entries WHERE workspace_id = $1 GROUP BY 1, 2, 3, 4) g
+		LEFT JOIN (SELECT transfer_id, json_agg(json_build_object('l', leg_no, 'b', bucket, 's', side, 't', (extract(epoch FROM effective_at) * 1000000)::bigint, 'n', total::text))::text AS entries
+			FROM (SELECT transfer_id, leg_no, bucket, side, effective_at, sum(amount) AS total FROM lf.entries WHERE workspace_id = $1 GROUP BY 1, 2, 3, 4, 5) g
 			GROUP BY transfer_id) n ON n.transfer_id = t.id
-		LEFT JOIN lf.events e ON e.workspace_id = $1 AND e.subject_type = 'transfer' AND e.subject_id = t.id
-		WHERE t.workspace_id = $1 ORDER BY t.id`, v.ws)
+		LEFT JOIN (SELECT transfer_id, json_agg(json_build_object('r', reference, 't', (extract(epoch FROM created_at) * 1000000)::bigint))::text AS captures
+			FROM lf.captures WHERE workspace_id = $1 GROUP BY transfer_id) c ON c.transfer_id = t.id
+		WHERE t.workspace_id = $1 ORDER BY t.id COLLATE "C"`, v.scanTransfer)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-
-	var cur transferFacts
-	var entries []entryGroup
-	var events []transferEvent
-	for rows.Next() {
-		var t transferFacts
-		var intent, metadata, legs, groups, payload string
-		var ev transferEvent
-		var occurredAt *time.Time
-		if err := rows.Scan(&t.ID, &t.Status, &t.Reference, &t.Kind, &t.Mode, &t.ReversesID, &t.Description, &t.InitiatedBy,
-			&t.AdmissionID, &t.IntentHash, &intent, &t.FailureCode, &t.EffectiveAt, &t.ExecuteAt, &t.ExpiresAt, &t.SettledAt, &metadata, &t.CreatedAt,
-			&legs, &groups, &ev.id, &ev.typ, &occurredAt, &payload); err != nil {
-			return err
-		}
-		if t.ID != cur.ID {
-			v.compareTransfer(cur, entries, events)
-			t.Metadata = json.RawMessage(metadata)
-			if err := json.Unmarshal([]byte(legs), &t.Legs); err != nil {
-				v.out.add("transfer_legs", t.ID, "amounts of at most 36 digits", "unreadable", "the legs cannot be read: %v", err)
-			}
-			if err := json.Unmarshal([]byte(intent), &t.Intent); err != nil {
-				v.out.add("transfer_event", t.ID, "a readable intent", intent, "the stored intent cannot be read")
-			}
-			entries, events = nil, nil
-			if err := json.Unmarshal([]byte(groups), &entries); err != nil {
-				return err
-			}
-			cur = t
-		}
-		if ev.id == "" {
-			continue
-		}
-		ev.occurredAt = *occurredAt
-		if err := json.Unmarshal([]byte(payload), &ev.facts); err != nil {
-			v.out.add("transfer_event", t.ID, "a transfer", "unreadable", "the payload of event %s cannot be read as a transfer", ev.id)
-		}
-		events = append(events, ev)
-	}
-	if err := rows.Err(); err != nil {
+	events, err := newPager(v, "lf_transfer_events", `SELECT subject_id, id, type, occurred_at, payload::text FROM lf.events
+		WHERE workspace_id = $1 AND subject_type = 'transfer' ORDER BY subject_id COLLATE "C", seq NULLS LAST, pos`, v.scanTransferEvent)
+	if err != nil {
 		return err
 	}
-	v.compareTransfer(cur, entries, events)
-	return nil
+	for {
+		t, err := rows.peek()
+		if t == nil || err != nil {
+			return err
+		}
+		var own []transferEvent
+		for {
+			ev, err := events.peek()
+			if err != nil {
+				return err
+			}
+			if ev == nil || ev.subject > t.ID {
+				break
+			}
+			if ev.subject == t.ID { // others belong to no transfer, which transfer_missing reports
+				own = append(own, *ev)
+			}
+			events.take()
+		}
+		v.compareTransfer(*t, own)
+		rows.take()
+	}
 }
 
-func (v *verifier) compareTransfer(t transferFacts, entries []entryGroup, events []transferEvent) {
-	if t.ID == "" {
-		return
+func (v *verifier) scanTransfer(row pgx.CollectableRow) (t transferRows, err error) {
+	var intent, metadata, legs, entries, captures string
+	if err := row.Scan(&t.ID, &t.Status, &t.Reference, &t.Kind, &t.Mode, &t.ReversesID, &t.Description, &t.InitiatedBy,
+		&t.AdmissionID, &t.IntentHash, &intent, &t.FailureCode, &t.EffectiveAt, &t.ExecuteAt, &t.ExpiresAt, &t.SettledAt, &metadata, &t.CreatedAt,
+		&legs, &t.legNos, &entries, &captures); err != nil {
+		return t, err
 	}
+	t.Metadata = json.RawMessage(metadata)
+	if err := json.Unmarshal([]byte(legs), &t.Legs); err != nil {
+		v.out.add("transfer_legs", t.ID, "amounts of at most 36 digits", "unreadable", "the legs cannot be read: %v", err)
+	}
+	if err := json.Unmarshal([]byte(intent), &t.Intent); err != nil {
+		v.out.add("transfer_event", t.ID, "a readable intent", intent, "the stored intent cannot be read")
+	}
+	return t, errors.Join(json.Unmarshal([]byte(entries), &t.entries), json.Unmarshal([]byte(captures), &t.captures))
+}
+
+func (v *verifier) scanTransferEvent(row pgx.CollectableRow) (ev transferEvent, err error) {
+	var payload string
+	if err := row.Scan(&ev.subject, &ev.id, &ev.typ, &ev.occurredAt, &payload); err != nil {
+		return ev, err
+	}
+	if err := json.Unmarshal([]byte(payload), &ev.facts); err != nil {
+		v.out.add("transfer_event", ev.subject, "a transfer", "unreadable", "the payload of event %s cannot be read as a transfer", ev.id)
+	}
+	return ev, nil
+}
+
+// compareTransfer takes the events in the order in which they happened.
+func (v *verifier) compareTransfer(t transferRows, events []transferEvent) {
 	if len(events) == 0 {
 		v.out.add("transfer_event_missing", t.ID, "an event for status "+t.Status, "none", "no event records this transfer")
 		return
 	}
-	slices.SortStableFunc(events, func(a, b transferEvent) int {
-		return cmp.Or(cmp.Compare(progress[a.typ], progress[b.typ]), a.facts.captured().Cmp(b.facts.captured()))
-	})
 	last := len(events) - 1
 	for i, ev := range events {
 		differ := func(field, want, got string) {
@@ -406,8 +506,8 @@ func (v *verifier) compareTransfer(t transferFacts, entries []entryGroup, events
 				v.out.add("transfer_event", t.ID, want, got, "%s differs from what event %s recorded", field, ev.id)
 			}
 		}
-		if i > 0 && progress[ev.typ] == 4 && progress[events[i-1].typ] == 4 {
-			v.out.add("transfer_event", t.ID, events[i-1].typ, ev.typ, "event %s records a second final status", ev.id)
+		if i > 0 && (stages[events[i-1].typ] == stageFinal || stages[ev.typ] < stages[events[i-1].typ]) {
+			v.out.add("transfer_event", t.ID, "nothing after "+events[i-1].typ, ev.typ, "event %s cannot follow the one before it", ev.id)
 		}
 		e := ev.facts
 		differ("id", e.ID, t.ID)
@@ -452,59 +552,101 @@ func (v *verifier) compareTransfer(t transferFacts, entries []entryGroup, events
 	if status != t.Status {
 		v.out.add("transfer_status", t.ID, status, t.Status, "the transfer's status differs from its events")
 	}
-	v.compareEntryTimes(t, entries, events)
+	v.compareEntryTimes(t, events)
+	v.compareCaptures(t, events)
 }
 
-// compareEntryTimes checks when each change of held and posted funds took effect, which
-// decides historical balances. Funds held or posted at once take the transfer's effective_at,
-// captures the occurred_at of their event, and releases and approvals either of the two.
-func (v *verifier) compareEntryTimes(t transferFacts, entries []entryGroup, events []transferEvent) {
+// clockSkew is how far a caller's effective_at may lie before the request without counting as
+// backdated. It must equal the one in internal/ledger.
+const clockSkew = time.Minute
+
+// compareEntryTimes checks when each change of held and posted funds took effect, leg by leg,
+// which decides historical balances. Everything takes the occurred_at of the event that caused
+// it, except what is held or posted at once, and a backdated transfer that an approval posted:
+// those take the transfer's effective_at.
+func (v *verifier) compareEntryTimes(t transferRows, events []transferEvent) {
 	type slot struct {
 		at           int64
+		leg          int
 		bucket, side string
 	}
 	actual, expected := map[slot]domain.Amount{}, map[slot]domain.Amount{}
-	for _, g := range entries {
+	for _, g := range t.entries {
 		var n domain.Amount
 		if err := n.Scan(g.Total); err != nil {
 			v.out.add("entry_time", t.ID, "at most 36 digits", g.Total, "the entries of this transfer cannot be added up")
 			return
 		}
-		at := slot{g.At, g.Bucket, g.Side}
+		at := slot{g.At, g.Leg, g.Bucket, g.Side}
 		actual[at], expected[at] = n, domain.Amount{}
 	}
-	var posted, held domain.Amount
+	backdated := t.EffectiveAt.Before(t.CreatedAt.Add(-clockSkew))
+	posted, held := make([]domain.Amount, len(t.legNos)), make([]domain.Amount, len(t.legNos))
 	before := 0
 	for _, ev := range events {
-		nowPosted, nowHeld := ev.facts.captured(), domain.Amount{}
-		if stage := progress[ev.typ]; stage == 2 || stage == 3 {
-			for _, l := range ev.facts.Legs {
-				nowHeld = nowHeld.Add(l.Amount).Sub(l.Captured).Sub(l.Released)
-			}
+		stage := stages[ev.typ]
+		at := ev.occurredAt.UnixMicro()
+		if before < stageWaiting || before == stageWaiting && ev.typ == store.EventTransferPosted && backdated {
+			at = t.EffectiveAt.UnixMicro()
 		}
-		moved := map[string]domain.Amount{"posted": nowPosted.Sub(posted), "held": nowHeld.Sub(held)}
-		capture := before == 3 && !moved["posted"].IsZero()
-		for bucket, amount := range moved {
-			if amount.IsZero() {
-				continue
+		before = stage
+		if len(ev.facts.Legs) != len(t.legNos) {
+			continue // reported as a different number of legs
+		}
+		for i, l := range ev.facts.Legs {
+			nowHeld := domain.Amount{}
+			if stage == stageWaiting || stage == stageHeld {
+				nowHeld = l.Amount.Sub(l.Captured).Sub(l.Released)
 			}
 			for _, side := range []string{"debit", "credit"} {
-				at := slot{t.EffectiveAt.UnixMicro(), bucket, side}
-				happened := slot{ev.occurredAt.UnixMicro(), bucket, side}
-				if _, found := actual[happened]; capture || before >= 2 && found {
-					at = happened
+				for _, m := range []struct {
+					bucket string
+					moved  domain.Amount
+				}{{"posted", l.Captured.Sub(posted[i])}, {"held", nowHeld.Sub(held[i])}} {
+					if !m.moved.IsZero() {
+						s := slot{at, t.legNos[i], m.bucket, side}
+						expected[s] = expected[s].Add(m.moved)
+					}
 				}
-				expected[at] = expected[at].Add(amount)
 			}
+			posted[i], held[i] = l.Captured, nowHeld
 		}
-		posted, held, before = nowPosted, nowHeld, progress[ev.typ]
 	}
-	for _, at := range slices.SortedFunc(maps.Keys(expected), func(a, b slot) int {
-		return cmp.Or(cmp.Compare(a.at, b.at), cmp.Compare(a.bucket, b.bucket), cmp.Compare(b.side, a.side))
-	}) {
-		if want, got := expected[at], actual[at]; want.Cmp(got) != 0 {
-			when := time.UnixMicro(at.at)
-			v.out.add("entry_time", t.ID, want.String(), got.String(), "%s %s entries effective at %s differ from what the transfer's events moved then", at.bucket, at.side, timeText(&when))
+	var wrong []slot
+	for at, want := range expected {
+		if want.Cmp(actual[at]) != 0 {
+			wrong = append(wrong, at)
+		}
+	}
+	slices.SortFunc(wrong, func(a, b slot) int {
+		return cmp.Or(cmp.Compare(a.at, b.at), cmp.Compare(a.leg, b.leg), cmp.Compare(a.bucket, b.bucket), cmp.Compare(b.side, a.side))
+	})
+	for _, at := range wrong {
+		when := time.UnixMicro(at.at)
+		v.out.add("entry_time", t.ID, expected[at].String(), actual[at].String(), "%s %s entries of leg %d effective at %s differ from what the transfer's events moved then", at.bucket, at.side, at.leg, timeText(&when))
+	}
+}
+
+// compareCaptures matches the stored capture references, which stop a repeated request from
+// capturing twice, with those in the events.
+func (v *verifier) compareCaptures(t transferRows, events []transferEvent) {
+	stored := map[captureRow]bool{}
+	for _, c := range t.captures {
+		stored[c] = true
+	}
+	for _, ev := range events {
+		if ev.facts.CaptureReference == "" {
+			continue
+		}
+		c := captureRow{ev.facts.CaptureReference, ev.occurredAt.UnixMicro()}
+		if !stored[c] {
+			v.out.add("capture", t.ID, c.Reference, "none", "the capture that event %s recorded is missing or has another time, so repeating it could capture again", ev.id)
+		}
+		delete(stored, c)
+	}
+	for _, c := range t.captures {
+		if stored[c] {
+			v.out.add("capture", t.ID, "none", c.Reference, "no event records this capture")
 		}
 	}
 }
@@ -559,13 +701,14 @@ func (v *verifier) chain() error {
 	defer rows.Close()
 
 	var (
-		lastSeq   int64
-		lastHash  = make([]byte, 32)
-		covered   int64 // to_seq of the previous checkpoint
-		batch     []sealedHash
-		lastEvent time.Time // newest occurred_at in batch
-		signed    bool
-		strangers = map[string]bool{}
+		lastSeq      int64
+		lastHash     = make([]byte, 32)
+		covered      int64 // to_seq of the previous checkpoint
+		batch        []sealedHash
+		lastUnsigned int64 // to_seq of the last checkpoint without a signature
+		announced    bool
+		signed       bool
+		strangers    = map[string]bool{}
 	)
 	for rows.Next() {
 		var ev domain.Event
@@ -595,9 +738,7 @@ func (v *verifier) chain() error {
 		}
 		lastSeq, lastHash = seq, hash
 		batch = append(batch, sealedHash{seq, stored})
-		if ev.OccurredAt.After(lastEvent) {
-			lastEvent = ev.OccurredAt
-		}
+		announced = announced || ev.Type == store.EventSigningStarted
 		if from == nil {
 			continue
 		}
@@ -624,17 +765,10 @@ func (v *verifier) chain() error {
 		case err == nil:
 			signed = true
 		case errors.Is(err, proof.ErrUnsigned):
-			// Its creation time is unsigned too, so the hashed times of its events count as well.
-			newest := cp.CreatedAt
-			if lastEvent.After(newest) {
-				newest = lastEvent
-			}
 			if signed {
 				v.out.add("checkpoint_unsigned", name, "a signature", "none", "the checkpoint is not signed although earlier ones are")
-			} else if len(v.svc.trusted) > 0 && !newest.Before(v.svc.unsignedBefore) {
-				v.out.add("checkpoint_unsigned", name, "a signature", "none", "the checkpoint is not signed although this server has a key; "+
-					"if it is from before signing was switched on, set LF_UNSIGNED_BEFORE to that time")
 			}
+			lastUnsigned = seq
 		case errors.Is(err, proof.ErrUntrustedKey):
 			signed = true
 			if !strangers[keyID] {
@@ -645,13 +779,29 @@ func (v *verifier) chain() error {
 			signed = true
 			v.out.add("checkpoint_signature", name, "a valid signature by key "+keyID, cp.Signature, "%v", err)
 		}
-		covered, batch, lastEvent = seq, batch[:0], time.Time{}
+		if signed && v.signedFrom == 0 {
+			v.signedFrom = *from
+		}
+		covered, batch = seq, batch[:0]
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
 	if len(batch) > 0 && !orphans[lastSeq] {
 		v.out.add("checkpoint_missing", fmt.Sprintf("seq %d to %d", batch[0].seq, lastSeq), "a checkpoint", "none", "sealed events are not covered by a checkpoint")
+	}
+	switch {
+	case !signed && lastUnsigned > 0 && len(v.svc.trusted) > 0:
+		v.out.add("checkpoint_unsigned", checkpointName(lastUnsigned), "a signature", "none",
+			"this server has a key but the newest checkpoint is not signed; if signing was just switched on, a sealer with the key signs the next one when it starts")
+	case signed && v.signedFrom > 1 && !announced:
+		// The sealer writes the announcement into the batch it signs, or right behind it.
+		if err := v.tx.QueryRow(v.ctx, `SELECT EXISTS (SELECT 1 FROM lf.events WHERE workspace_id = $1 AND type = $2)`, v.ws, store.EventSigningStarted).Scan(&announced); err != nil {
+			return err
+		}
+		if !announced {
+			v.out.add("checkpoint_unsigned", checkpointName(v.signedFrom-1), "a signature", "none", "no event says that signing started here, so earlier signatures were removed")
+		}
 	}
 	var headSeq int64
 	var head []byte

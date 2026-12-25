@@ -19,43 +19,56 @@ import (
 // are those of the event payload. Balances, versions of accounts and last_used_at change
 // without an event and are left out.
 //
-// The latest event is the last one sealed: rows are locked while they change, so an earlier
-// change is never sealed after a later one. Within a batch and among unsealed events the order
-// comes from event IDs, that is, from the servers' clocks. Final states come first regardless.
+// The latest event is the last one sealed or, if some are not sealed yet, the last one written.
+// A row is locked while it changes, so its events are written and sealed in the order of the
+// changes.
 var resources = []struct {
 	kind, table, id, subject string
 	events                   string // narrows the events of the subject type
-	first                    string // true for final events, which sort first; type is never null
 	state                    string
-	optional                 bool // rows without any event are fine if state is empty
+	fixed                    string // a field that only the first event has, because it cannot change
 }{
 	{
-		kind: "account_event", table: "lf.accounts", id: "id", subject: "account", events: "true", first: "type IS NULL",
+		kind: "asset_event", table: "lf.assets", id: "code", subject: "asset", events: "true",
+		state: `'code', code, 'scale', scale, 'created_at', created_at`,
+	},
+	{
+		kind: "ledger_event", table: "lf.ledgers", id: "id", subject: "ledger", events: "true",
+		state: `'id', id, 'name', name, 'description', description, 'metadata', metadata, 'created_at', created_at`,
+	},
+	{
+		kind: "account_event", table: "lf.accounts", id: "id", subject: "account", events: "true",
 		state: `'id', id, 'ledger_id', ledger_id, 'asset', asset, 'name', name, 'code', code, 'kind', kind, 'status', status,
 			'floor', floor::text, 'metadata', metadata, 'created_at', created_at`,
 	},
 	{
-		kind: "principal_event", table: "lf.principals", id: "id", subject: "agent", events: "true", first: "type = 'agent.revoked'",
+		kind: "principal_event", table: "lf.principals", id: "id", subject: "agent", events: "true",
 		state: `'id', id, 'kind', kind, 'name', name, 'external_id', external_id, 'parent_id', parent_id, 'root_id', root_id, 'depth', depth,
 			'scopes', scopes, 'status', status, 'frozen_by', frozen_by, 'frozen_reason', frozen_reason, 'frozen_at', frozen_at, 'metadata', metadata, 'created_at', created_at`,
 	},
 	{
-		kind: "key_event", table: "lf.api_keys", id: "id", subject: "key", events: "true", first: "type = 'key.revoked'",
-		state: `'id', id, 'principal_id', principal_id, 'name', name, 'hint', hint, 'expires_at', expires_at, 'revoked_at', revoked_at, 'created_at', created_at`,
+		kind: "key_event", table: "lf.api_keys", id: "id", subject: "key", events: "true", fixed: "secret_digest",
+		state: `'id', id, 'principal_id', principal_id, 'name', name, 'hint', hint, 'expires_at', expires_at, 'revoked_at', revoked_at, 'created_at', created_at,
+			'secret_digest', encode(sha256(secret_hash), 'hex')`,
 	},
 	{
 		// policy.denied shares the subject type but describes an admission; see denials.
-		kind: "policy_event", table: "lf.policies", id: "principal_id", subject: "policy", events: "type <> 'policy.denied'", first: "type IS NULL",
+		kind: "policy_event", table: "lf.policies", id: "principal_id", subject: "policy", events: "type <> 'policy.denied'",
 		state: `'principal_id', principal_id, 'version', version, 'document', document, 'updated_by', updated_by, 'updated_at', updated_at`,
 	},
 	{
-		kind: "approval_event", table: "lf.approvals", id: "id", subject: "approval", events: "true", first: "type <> 'approval.requested'",
+		kind: "approval_event", table: "lf.approvals", id: "id", subject: "approval", events: "true",
 		state: `'id', id, 'transfer_id', transfer_id, 'admission_id', admission_id, 'requested_by', requested_by, 'status', status, 'trigger', trigger,
 			'expires_at', expires_at, 'decided_by', decided_by, 'decided_at', decided_at, 'decision_reason', decision_reason, 'created_at', created_at`,
 	},
 	{
-		kind: "workspace_event", table: "lf.workspaces", id: "id", subject: "workspace", events: "true", first: "type IS NULL", optional: true,
-		state: `'halted_at', halted_at, 'halted_by', halted_by, 'halt_reason', halt_reason`,
+		kind: "webhook_event", table: "lf.webhook_endpoints", id: "id", subject: "webhook", events: "true", fixed: "destination_digest",
+		state: `'id', id, 'event_types', event_types, 'enabled', enabled, 'created_at', created_at,
+			'destination_digest', encode(sha256(convert_to(secret || E'\n' || url, 'UTF8')), 'hex')`,
+	},
+	{
+		kind: "workspace_event", table: "lf.workspaces", id: "id", subject: "workspace", events: "true",
+		state: `'id', id, 'name', name, 'metadata', metadata, 'created_at', created_at, 'halted_at', halted_at, 'halted_by', halted_by, 'halt_reason', halt_reason`,
 	},
 }
 
@@ -65,19 +78,21 @@ func (v *verifier) resources() error {
 		if r.table == "lf.workspaces" {
 			column = "id"
 		}
-		rows, err := v.tx.Query(v.ctx, fmt.Sprintf(`WITH latest AS (
-				SELECT DISTINCT ON (subject_id) subject_id, id FROM lf.events
-				WHERE workspace_id = $1 AND subject_type = '%s' AND %s
-				ORDER BY subject_id, (%s) DESC, seq DESC NULLS FIRST, id DESC)
-			SELECT coalesce(r.id, l.subject_id), coalesce(r.state, ''), coalesce(e.id, ''), coalesce(e.type, ''), coalesce(e.payload::text, '')
+		rows, err := v.tx.Query(v.ctx, fmt.Sprintf(`WITH ev AS (
+				SELECT subject_id, id, seq, pos FROM lf.events WHERE workspace_id = $1 AND subject_type = '%s' AND %s),
+			latest AS (SELECT DISTINCT ON (subject_id) subject_id, id FROM ev ORDER BY subject_id, seq DESC NULLS FIRST, pos DESC),
+			first AS (SELECT DISTINCT ON (subject_id) subject_id, id FROM ev WHERE $2 ORDER BY subject_id, seq NULLS LAST, pos)
+			SELECT coalesce(r.id, l.subject_id), coalesce(r.state, ''), coalesce(e.id, ''), coalesce(e.type, ''), coalesce(e.payload::text, ''), coalesce(o.payload::text, '')
 			FROM (SELECT %s AS id, json_build_object(%s)::text AS state FROM %s WHERE %s = $1) r
 			FULL JOIN latest l ON l.subject_id = r.id
-			LEFT JOIN lf.events e ON e.id = l.id ORDER BY 1`, r.subject, r.events, r.first, r.id, r.state, r.table, column), v.ws)
+			LEFT JOIN lf.events e ON e.id = l.id
+			LEFT JOIN first f ON f.subject_id = l.subject_id
+			LEFT JOIN lf.events o ON o.id = f.id ORDER BY 1`, r.subject, r.events, r.id, r.state, r.table, column), v.ws, r.fixed != "")
 		if err != nil {
 			return fmt.Errorf("check %s: %w", r.kind, err)
 		}
-		var id, state, eventID, eventType, payload string
-		_, err = pgx.ForEachRow(rows, []any{&id, &state, &eventID, &eventType, &payload}, func() error {
+		var id, state, eventID, eventType, payload, original string
+		_, err = pgx.ForEachRow(rows, []any{&id, &state, &eventID, &eventType, &payload, &original}, func() error {
 			switch {
 			case eventType == store.EventPolicyDeleted:
 				if state != "" {
@@ -85,13 +100,10 @@ func (v *verifier) resources() error {
 				}
 			case state == "":
 				v.out.add(r.kind, id, "a row in "+r.table, "none", "event %s (%s) describes something that no longer exists", eventID, eventType)
-			case eventID == "" && !r.optional:
+			case eventID == "":
 				v.out.add(r.kind, id, "an event", "none", "no event records this row of %s", r.table)
 			default:
-				if eventID == "" {
-					payload, eventID = "{}", "(none)"
-				}
-				v.compareRow(r.kind, id, eventID, state, payload)
+				v.compareRow(r.kind, id, eventID, state, payload, r.fixed, original)
 			}
 			return nil
 		})
@@ -102,12 +114,20 @@ func (v *verifier) resources() error {
 	return nil
 }
 
-// compareRow compares every field of state with the event's payload.
-func (v *verifier) compareRow(kind, id, eventID, state, payload string) {
+// compareRow compares every field of state with the event's payload, but the field named fixed
+// with the first event.
+func (v *verifier) compareRow(kind, id, eventID, state, payload, fixed, original string) {
 	var row, event map[string]json.RawMessage
 	if json.Unmarshal([]byte(state), &row) != nil || json.Unmarshal([]byte(payload), &event) != nil {
 		v.out.add(kind, id, "a readable payload", "unreadable", "event %s cannot be compared with the current row", eventID)
 		return
+	}
+	if fixed != "" {
+		var first map[string]json.RawMessage
+		if json.Unmarshal([]byte(original), &first) != nil {
+			first = nil
+		}
+		event[fixed] = first[fixed]
 	}
 	for _, field := range slices.Sorted(func(yield func(string) bool) {
 		for k := range row {
@@ -202,7 +222,7 @@ func (v *verifier) denials() error {
 				continue
 			}
 			matched[facts[i].ID] = true
-			v.compareRow("admission_event", facts[i].ID, d.eventID, state, d.payload)
+			v.compareRow("admission_event", facts[i].ID, d.eventID, state, d.payload, "", "")
 		}
 		if len(page) < denialPage {
 			break

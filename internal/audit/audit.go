@@ -21,11 +21,11 @@ import (
 )
 
 type Service struct {
-	db             *store.DB
-	signer         *proof.Signer
-	trusted        []ed25519.PublicKey
-	unsignedBefore time.Time
-	memory         memory
+	db        *store.DB
+	signer    *proof.Signer
+	trusted   []ed25519.PublicKey
+	memory    memory
+	verifying slots
 }
 
 var _ domain.AuditService = (*Service)(nil)
@@ -42,11 +42,6 @@ func New(db *store.DB, signer *proof.Signer) *Service {
 // Trust adds public keys whose signatures Verify accepts, such as a key retired by rotation.
 // Call it before the service is used.
 func (s *Service) Trust(keys ...ed25519.PublicKey) { s.trusted = append(s.trusted, keys...) }
-
-// AllowUnsignedBefore accepts unsigned checkpoints from before t, for a server that ran without
-// a signing key at first. Otherwise every unsigned checkpoint is a finding once a key is
-// known. Call it before the service is used.
-func (s *Service) AllowUnsignedBefore(t time.Time) { s.unsignedBefore = t }
 
 const eventColumns = `id, type, subject_type, subject_id, actor_id, payload::text, occurred_at, seq, prev_hash, hash`
 
@@ -141,6 +136,9 @@ func (s *Service) Status(ctx context.Context, a domain.Actor) (domain.AuditStatu
 	if err := a.Require(domain.ScopeAuditRead); err != nil {
 		return st, err
 	}
+	// Read before the snapshot starts: a chain sealed further in between is no sign of a change,
+	// while a head newer than the snapshot would look like one.
+	known := s.memory.get(a.WorkspaceID)
 	err := s.db.ReadWorkspace(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
 		st = domain.AuditStatus{}
 		var oldest *time.Time
@@ -151,8 +149,13 @@ func (s *Service) Status(ctx context.Context, a domain.Actor) (domain.AuditStatu
 		if head.seq > 0 {
 			st.SealedSeq, st.HeadHash = head.seq, head.hash.String()
 		}
-		if st.SealingStopped, err = s.checkHead(ctx, tx, a.WorkspaceID, head); err != nil {
+		if st.SealingStopped, err = checkHead(ctx, tx, a.WorkspaceID, known, head); err != nil {
 			return err
+		}
+		if st.SealingStopped == "" {
+			if st.SealingStopped, err = readStop(ctx, tx, a.WorkspaceID); err != nil {
+				return err
+			}
 		}
 		if err := tx.QueryRow(ctx, `SELECT count(*), min(occurred_at) FROM lf.events WHERE workspace_id = $1 AND seq IS NULL`,
 			a.WorkspaceID).Scan(&st.Unsealed, &oldest); err != nil {
