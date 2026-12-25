@@ -118,11 +118,11 @@ func TestConcurrentWorkers(t *testing.T) {
 		if i%2 == 0 {
 			req.Mode, req.ExpiresAt = domain.ModeHold, in(200*time.Millisecond)
 		} else {
-			req.ExecuteAt = in(200 * time.Millisecond)
+			req.ExecuteAt = in(30*time.Minute + 200*time.Millisecond)
 		}
 		e.create(req)
 	}
-	time.Sleep(250 * time.Millisecond)
+	e.elapse()
 	var total atomic.Int64
 	parallel(8, func(int) {
 		n, err := e.svc.RunDue(e.ctx, 100)

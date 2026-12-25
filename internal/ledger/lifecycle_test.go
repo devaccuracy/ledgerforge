@@ -269,7 +269,7 @@ func TestExpiry(t *testing.T) {
 	src, dst := e.funded(100), e.account("0")
 	soon := func(n int64) domain.CreateTransfer {
 		h := hold(src, dst, n)
-		h.ExpiresAt = in(250 * time.Millisecond)
+		h.ExpiresAt = in(30*time.Minute + 250*time.Millisecond)
 		return h
 	}
 	plain, partial, manual := e.create(soon(10)), e.create(soon(20)), e.create(soon(5))
@@ -277,11 +277,11 @@ func TestExpiry(t *testing.T) {
 	must(t, err)
 	e.fake.requireApproval()
 	waiting := e.create(soon(30))
-	e.fake.ttl = 250 * time.Millisecond
+	e.fake.ttl = 30 * time.Minute
 	lateApproval := e.create(transfer(src, dst, 1)) // expires with its approval
 	e.fake.allow()
 	e.runDue(0)
-	time.Sleep(300 * time.Millisecond)
+	e.elapse()
 
 	// The deadline holds before any worker has run.
 	_, err = e.capture(plain.ID, false)
@@ -308,7 +308,7 @@ func TestScheduled(t *testing.T) {
 	e := newEnv(t)
 	src, dst := e.funded(100), e.account("0")
 	at := func(in domain.CreateTransfer) domain.CreateTransfer {
-		in.ExecuteAt = new(time.Now().Add(400 * time.Millisecond))
+		in.ExecuteAt = new(time.Now().Add(30 * time.Minute))
 		return in
 	}
 	child := storetest.Actor(t, e.db, e.ws, domain.PrincipalAgent, &e.actor, domain.ScopeTransfersWrite)
@@ -347,7 +347,7 @@ func TestScheduled(t *testing.T) {
 		}
 		return domain.PolicyOutcome{Decision: domain.DecisionAllowed}
 	})
-	time.Sleep(450 * time.Millisecond)
+	e.elapse()
 	e.runDue(7)
 	e.runDue(0)
 

@@ -21,10 +21,10 @@ func TestScheduledNeedsCurrentScope(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	req := transfer(e.funded(100), e.account("0"), 70)
-	req.ExecuteAt = in(50 * time.Millisecond)
+	req.ExecuteAt = in(30*time.Minute + 50*time.Millisecond)
 	scheduled := e.create(req)
 	e.exec(`UPDATE lf.principals SET scopes = '{transfers:read}' WHERE id = $1`, e.actor.Principal.ID)
-	time.Sleep(80 * time.Millisecond)
+	e.elapse()
 	e.runDue(1)
 	got := e.get(scheduled.ID)
 	if got.Status != domain.StatusFailed || got.FailureCode != string(domain.CodeForbidden) {
@@ -158,13 +158,13 @@ func TestRunDueMovesPastFailures(t *testing.T) {
 	e.fake.broken = map[string]bool{}
 	for range 5 {
 		req := transfer(src, dst, 1)
-		req.ExecuteAt = in(100 * time.Millisecond)
+		req.ExecuteAt = in(30*time.Minute + 100*time.Millisecond)
 		e.fake.broken[e.create(req).ID] = true
 	}
 	good := hold(src, dst, 50)
-	good.ExpiresAt = in(150 * time.Millisecond)
+	good.ExpiresAt = in(30*time.Minute + 150*time.Millisecond)
 	healthy := e.create(good)
-	time.Sleep(200 * time.Millisecond)
+	e.elapse()
 	var log bytes.Buffer
 	e.svc.Logger = slog.New(slog.NewTextHandler(&log, nil))
 	if n, err := e.svc.RunDue(e.ctx, 2); n != 1 || err != nil {
@@ -185,7 +185,7 @@ func TestRunDueSharesFairly(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	src, dst := e.funded(100), e.account("0")
-	due := in(100 * time.Millisecond)
+	due := in(30*time.Minute + 100*time.Millisecond)
 	for range 10 {
 		req := transfer(src, dst, 1)
 		req.ExecuteAt = due
@@ -194,10 +194,10 @@ func TestRunDueSharesFairly(t *testing.T) {
 	ws := storetest.Workspace(t, e.db)
 	other := storetest.Actor(t, e.db, ws, domain.PrincipalService, nil, domain.ScopeAll)
 	req := transfer(storetest.Account(t, e.db, ws, "USD", ""), storetest.Account(t, e.db, ws, "USD", "0"), 1)
-	req.ExecuteAt = in(150 * time.Millisecond)
+	req.ExecuteAt = in(30*time.Minute + 150*time.Millisecond)
 	late, _, err := e.svc.CreateTransfer(e.ctx, other, req)
 	must(t, err)
-	time.Sleep(200 * time.Millisecond)
+	e.elapse()
 	if n, err := e.svc.RunDue(e.ctx, 2); n != 2 || err != nil {
 		t.Fatalf("RunDue: %d %v", n, err)
 	}

@@ -184,9 +184,9 @@ func TestIdempotency(t *testing.T) {
 
 	// A scheduled transfer still replays once its execute_at is in the past.
 	later := transfer(src, dst, 1)
-	later.ExecuteAt = in(150 * time.Millisecond)
+	later.ExecuteAt = in(30*time.Minute + 150*time.Millisecond)
 	scheduled := e.create(later)
-	time.Sleep(200 * time.Millisecond)
+	e.elapse()
 	again, replayed, err = e.svc.CreateTransfer(e.ctx, e.actor, later)
 	if err != nil || !replayed || again.ID != scheduled.ID {
 		t.Errorf("replay after execute_at: %v %v %s", replayed, err, again.ID)

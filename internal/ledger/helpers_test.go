@@ -107,7 +107,7 @@ func (f *fakeAdmitter) OpenApproval(ctx context.Context, tx pgx.Tx, adm domain.A
 	ttl := f.ttl
 	f.mu.Unlock()
 	if ttl == 0 {
-		ttl = time.Hour
+		ttl = 24 * time.Hour
 	}
 	a := domain.Approval{ID: store.NewID(store.PrefixApproval), TransferID: transferID, Status: domain.ApprovalPending}
 	_, err := tx.Exec(ctx, `INSERT INTO lf.approvals (id, workspace_id, transfer_id, admission_id, requested_by, expires_at)
@@ -247,6 +247,14 @@ func (e *env) exec(sql string, args ...any) {
 	e.Helper()
 	_, err := e.db.Pool.Exec(e.ctx, sql, args...)
 	must(e, err)
+}
+
+// elapse lets an hour pass for every stored deadline, so tests do not depend on how fast they run.
+func (e *env) elapse() {
+	e.Helper()
+	e.exec(`UPDATE lf.transfers SET execute_at = execute_at - interval '1 hour', expires_at = expires_at - interval '1 hour'
+		WHERE status IN ('scheduled', 'held', 'awaiting_approval')`)
+	e.exec(`UPDATE lf.approvals SET expires_at = expires_at - interval '1 hour' WHERE status = 'pending'`)
 }
 
 func transfer(source, destination string, amount int64) domain.CreateTransfer {
