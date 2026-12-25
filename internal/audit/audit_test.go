@@ -553,22 +553,27 @@ func TestListsStatusAndScopes(t *testing.T) {
 func BenchmarkVerify100k(b *testing.B) {
 	f := newFixture(b, storetest.New(b), signer(b, 1))
 	const n = 50_000
-	f.tamper(`INSERT INTO lf.accounts (id, workspace_id, ledger_id, asset, name, kind, floor, posted_debits, posted_credits)
-		SELECT 'acc_b' || lpad(i::text, 25, '0'), $1, (SELECT ledger_id FROM lf.accounts WHERE id = $2), 'USD', 'x', 'liability', NULL, $3::int / 1000 * 100, $3::int / 1000 * 100
+	const at = `timestamptz '2026-01-01T00:00:00Z'`
+	f.tamper(`INSERT INTO lf.accounts (id, workspace_id, ledger_id, asset, name, kind, floor, posted_debits, posted_credits, created_at)
+		SELECT 'acc_b' || lpad(i::text, 25, '0'), $1, (SELECT ledger_id FROM lf.accounts WHERE id = $2), 'USD', 'x', 'liability', NULL, $3::int / 1000 * 100, $3::int / 1000 * 100, `+at+`
 		FROM generate_series(0, 999) i`, f.ws, f.src, n)
 	acc := func(e string) string { return `'acc_b' || lpad(((` + e + `) % 1000)::text, 25, '0')` }
-	f.tamper(`INSERT INTO lf.transfers (id, workspace_id, reference, fingerprint, kind, mode, status, initiated_by, effective_at)
-		SELECT 'trf_' || lpad(i::text, 26, '0'), $1, 'r' || i, '\x00', 'transfer', 'post', 'posted', $2, now() FROM generate_series(1, $3::int) i`, f.ws, f.human.ID(), n)
+	f.tamper(`INSERT INTO lf.transfers (id, workspace_id, reference, fingerprint, kind, mode, status, initiated_by, effective_at, created_at, settled_at)
+		SELECT 'trf_' || lpad(i::text, 26, '0'), $1, 'r' || i, '\x00', 'transfer', 'post', 'posted', $2, `+at+`, `+at+`, `+at+` FROM generate_series(1, $3::int) i`, f.ws, f.human.ID(), n)
 	f.tamper(`INSERT INTO lf.transfer_legs (workspace_id, transfer_id, leg_no, source_account_id, destination_account_id, asset, amount, captured)
 		SELECT $1, 'trf_' || lpad(i::text, 26, '0'), 0, `+acc("i")+`, `+acc("i+1")+`, 'USD', 100, 100 FROM generate_series(1, $2::int) i`, f.ws, n)
 	f.tamper(`INSERT INTO lf.entries (workspace_id, transfer_id, leg_no, account_id, bucket, side, amount, effective_at)
-		SELECT $1, transfer_id, 0, CASE s WHEN 'debit' THEN source_account_id ELSE destination_account_id END, 'posted', s, 100, now()
+		SELECT $1, transfer_id, 0, CASE s WHEN 'debit' THEN source_account_id ELSE destination_account_id END, 'posted', s, 100, `+at+`
 		FROM lf.transfer_legs, unnest(ARRAY['debit','credit']) s WHERE workspace_id = $1`, f.ws)
 	f.tamper(`INSERT INTO lf.events (id, workspace_id, type, subject_type, subject_id, actor_id, payload, occurred_at)
 		SELECT 'evt_' || substr(t.id, 5), $1, 'transfer.posted', 'transfer', t.id, t.initiated_by,
-			json_build_object('id', t.id, 'reference', t.reference, 'kind', t.kind, 'mode', t.mode, 'status', t.status, 'description', 'monthly invoice', 'initiated_by', t.initiated_by,
-				'legs', json_build_array(json_build_object('source', l.source_account_id, 'destination', l.destination_account_id, 'asset', 'USD', 'amount', '100', 'captured', '100', 'released', '0', 'reversed', '0'))), now()
+			json_build_object('id', t.id, 'reference', t.reference, 'kind', t.kind, 'mode', t.mode, 'status', t.status, 'description', t.description, 'effective_at', t.effective_at, 'created_at', t.created_at, 'settled_at', t.settled_at, 'initiated_by', t.initiated_by,
+				'legs', json_build_array(json_build_object('source', l.source_account_id, 'destination', l.destination_account_id, 'asset', 'USD', 'amount', '100', 'captured', '100', 'released', '0', 'reversed', '0'))), `+at+`
 		FROM lf.transfers t JOIN lf.transfer_legs l ON l.transfer_id = t.id WHERE t.workspace_id = $1`, f.ws)
+	f.tamper(`INSERT INTO lf.events (id, workspace_id, type, subject_type, subject_id, actor_id, payload, occurred_at)
+		SELECT 'evt_' || substr(id, 5), $1, 'account.created', 'account', id, 'x', json_build_object('id', id, 'ledger_id', ledger_id, 'asset', asset,
+			'name', name, 'kind', kind, 'status', status, 'floor', floor::text, 'created_at', created_at), `+at+`
+		FROM lf.accounts WHERE workspace_id = $1 AND id LIKE 'acc_b%'`, f.ws)
 	start := time.Now()
 	sealed := f.seal(1000)
 	b.Logf("sealed %d events in %v", sealed, time.Since(start))
