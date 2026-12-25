@@ -283,6 +283,8 @@ const (
 	DecisionAllowed          Decision = "allowed"
 	DecisionApprovalRequired Decision = "approval_required"
 	DecisionDenied           Decision = "denied"
+	// DecisionNotEvaluated appears only in previews that fail before policy is consulted.
+	DecisionNotEvaluated Decision = "not_evaluated"
 )
 
 type PolicyOutcome struct {

@@ -77,7 +77,7 @@ func (s *Service) previewWith(ctx context.Context, a domain.Actor,
 ) (domain.Preview, error) {
 	var p domain.Preview
 	err := s.read(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
-		p = domain.Preview{Effects: []domain.AccountEffect{}}
+		p = domain.Preview{Policy: domain.PolicyOutcome{Decision: domain.DecisionNotEvaluated}, Effects: []domain.AccountEffect{}}
 		now := store.Now()
 		d, prior, err := prepare(tx, now)
 		if err != nil {

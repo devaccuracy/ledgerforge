@@ -345,13 +345,18 @@ func TestPreview(t *testing.T) {
 	}
 	e.fake.allow()
 
+	if p := preview(transfer(src, storetest.Account(t, e.db, e.ws, "EUR", "0"), 1)); p.Error == nil ||
+		p.Error.Code != domain.CodeAssetMismatch || p.Policy.Decision != domain.DecisionNotEvaluated {
+		t.Errorf("asset mismatch preview: %s", asJSON(t, p))
+	}
+
 	done := transfer(src, dst, 10)
 	original := e.create(done)
 	if p := preview(done); !p.WouldSucceed || p.Status != domain.StatusPosted || len(p.Effects) != 0 {
 		t.Errorf("replay preview: %s", asJSON(t, p))
 	}
 	done.Amount = amt(11)
-	if p := preview(done); p.Error == nil || p.Error.Code != domain.CodeReferenceConflict {
+	if p := preview(done); p.Error == nil || p.Error.Code != domain.CodeReferenceConflict || p.Policy.Decision != domain.DecisionNotEvaluated {
 		t.Errorf("conflict preview: %s", asJSON(t, p))
 	}
 	_, err := e.svc.PreviewTransfer(e.ctx, e.actor, transfer("acc_none", dst, 1))
@@ -364,7 +369,7 @@ func TestPreview(t *testing.T) {
 	}
 	r, err = e.svc.PreviewReversal(e.ctx, e.actor, original.ID, domain.ReverseTransfer{Reference: "r1", Legs: []domain.LegAmount{leg(0, 11)}})
 	must(t, err)
-	if r.Error == nil || r.Error.Code != domain.CodeReversalExceedsPosted {
+	if r.Error == nil || r.Error.Code != domain.CodeReversalExceedsPosted || r.Policy.Decision != domain.DecisionNotEvaluated {
 		t.Errorf("excess reversal preview: %s", asJSON(t, r))
 	}
 	_, err = e.svc.PreviewReversal(e.ctx, e.actor, "trf_none", domain.ReverseTransfer{Reference: "r1"})
