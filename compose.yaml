@@ -1,0 +1,37 @@
+# PostgreSQL and LedgerForge, reachable from this machine only.
+#   POSTGRES_PASSWORD=$(openssl rand -hex 24) docker compose up --build
+# The password becomes part of a URL, so use letters and digits.
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: ledgerforge
+      POSTGRES_DB: ledgerforge
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "ledgerforge"]
+      interval: 2s
+      retries: 30
+    restart: unless-stopped
+
+  ledgerforge:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      LF_DATABASE_URL: postgres://ledgerforge:${POSTGRES_PASSWORD}@postgres:5432/ledgerforge?sslmode=disable
+      LF_OPERATOR_TOKEN: ${LF_OPERATOR_TOKEN:-}
+      LF_SIGNING_KEY: ${LF_SIGNING_KEY:-}
+    ports:
+      - "127.0.0.1:8420:8420"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 50s
+    restart: unless-stopped
+
+volumes:
+  postgres:
