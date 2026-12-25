@@ -315,7 +315,7 @@ type transferFacts struct {
 	InitiatedBy string          `json:"initiated_by"`
 	AdmissionID string          `json:"admission_id"`
 	IntentHash  string          `json:"intent_hash"`
-	Intent      *domain.Intent  `json:"intent"`
+	Intent      json.RawMessage `json:"intent"`
 	FailureCode string          `json:"failure_code"`
 	EffectiveAt time.Time       `json:"effective_at"`
 	ExecuteAt   *time.Time      `json:"execute_at"`
@@ -472,12 +472,9 @@ func (v *verifier) scanTransfer(row pgx.CollectableRow) (t transferRows, err err
 		&legs, &t.legNos, &entries, &captures); err != nil {
 		return t, err
 	}
-	t.Metadata = json.RawMessage(metadata)
+	t.Metadata, t.Intent = json.RawMessage(metadata), json.RawMessage(intent)
 	if err := json.Unmarshal([]byte(legs), &t.Legs); err != nil {
 		v.out.add("transfer_legs", t.ID, "amounts of at most 36 digits", "unreadable", "the legs cannot be read: %v", err)
-	}
-	if err := json.Unmarshal([]byte(intent), &t.Intent); err != nil {
-		v.out.add("transfer_event", t.ID, "a readable intent", intent, "the stored intent cannot be read")
 	}
 	return t, errors.Join(json.Unmarshal([]byte(entries), &t.entries), json.Unmarshal([]byte(captures), &t.captures))
 }
@@ -518,7 +515,9 @@ func (v *verifier) compareTransfer(t transferRows, events []transferEvent) {
 		differ("description", e.Description, t.Description)
 		differ("initiated_by", e.InitiatedBy, t.InitiatedBy)
 		differ("intent_hash", e.IntentHash, t.IntentHash)
-		differ("intent", intentText(e.Intent), intentText(t.Intent))
+		if !sameJSON("intent", e.Intent, t.Intent) {
+			differ("intent", shown(e.Intent), shown(t.Intent))
+		}
 		differ("effective_at", timeText(&e.EffectiveAt), timeText(&t.EffectiveAt))
 		differ("execute_at", timeText(e.ExecuteAt), timeText(t.ExecuteAt))
 		differ("expires_at", timeText(e.ExpiresAt), timeText(t.ExpiresAt))
@@ -656,14 +655,6 @@ func timeText(t *time.Time) string {
 		return "none"
 	}
 	return proof.FormatTime(*t)
-}
-
-func intentText(i *domain.Intent) string {
-	if i.Empty() {
-		return ""
-	}
-	b, _ := json.Marshal(i)
-	return string(b)
 }
 
 type sealedHash struct {

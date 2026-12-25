@@ -63,6 +63,7 @@ func TestTampering(t *testing.T) {
 			UPDATE lf.accounts SET posted_debits = posted_debits + CASE WHEN floor IS NULL THEN 800 ELSE 0 END, posted_credits = posted_credits + CASE WHEN floor IS NULL THEN 0 ELSE 800 END
 			WHERE workspace_id = (SELECT workspace_id FROM lf.transfers WHERE id = $1)`, "approved", []string{"transfer_event"}, ""},
 		{"rationale", `UPDATE lf.transfers SET intent = '{"rationale":"innocent"}' WHERE id = $1`, "posted", []string{"transfer_event"}, ""},
+		{"unknown field in the intent", `UPDATE lf.transfers SET intent = intent || '{"z":1}' WHERE id = $1`, "posted", []string{"transfer_event"}, ""},
 		{"initiator", `UPDATE lf.transfers SET initiated_by = (SELECT decided_by FROM lf.approvals WHERE workspace_id = transfers.workspace_id AND decided_by IS NOT NULL LIMIT 1) WHERE id = $1`, "posted", []string{"transfer_event", "admission"}, ""},
 		{"reversed amount", `UPDATE lf.transfer_legs SET reversed = 0 WHERE transfer_id = $1`, "posted", []string{"transfer_reversed"}, ""},
 		{"approver", `UPDATE lf.approvals SET decided_by = 'operator' WHERE transfer_id = $1`, "approved", []string{"approval_event"}, "*"},
