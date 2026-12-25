@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/devaccuracy/ledgerforge/v2/internal/domain"
+	"github.com/devaccuracy/ledgerforge/v2/internal/strictjson"
 )
 
 const (
@@ -123,7 +124,7 @@ func parseActAs(header string) (actAsPerson, error) {
 		return p, invalid
 	}
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(strings.TrimRight(header, "="))
-	if err != nil || decodeStrict(raw, &p) != nil {
+	if err != nil || strictjson.Decode(raw, &p) != nil {
 		return p, invalid
 	}
 	if p.ID == "" || p.Name == "" || p.Scopes == nil || len(p.ID) > 200 || len(p.Name) > 200 {

@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/devaccuracy/ledgerforge/v2/internal/domain"
+	"github.com/devaccuracy/ledgerforge/v2/internal/strictjson"
 )
 
 // Options configures New. The four services are required.
@@ -113,7 +114,7 @@ func (c *call) body(dst any) error {
 	if err != nil {
 		return err
 	}
-	return decodeStrict(data, dst)
+	return strictjson.Decode(data, dst)
 }
 
 // optionalBody also accepts no body at all.
@@ -125,7 +126,7 @@ func (c *call) optionalBody(dst any) error {
 	if err != nil || len(data) == 0 {
 		return err
 	}
-	return decodeStrict(data, dst)
+	return strictjson.Decode(data, dst)
 }
 
 func (c *call) noBody() error { return c.optionalBody(&struct{}{}) }
