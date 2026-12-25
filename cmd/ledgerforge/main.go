@@ -33,6 +33,7 @@ Usage: ledgerforge <command> [flags]
   verify                      check balances and the audit chain
                               (exit 0 clean, 1 findings, 2 could not run, 3 pending only)
   audit export                print checkpoints (to keep as an anchor) or events
+  audit resume                accept a changed audit chain, such as after restoring a backup
   receipt verify <file>       check receipts offline
   import-v1                   copy a LedgerForge v1 database into a workspace
   demo                        fill a workspace with a fictional company
@@ -108,7 +109,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 	commands := map[string]func(context.Context, []string) error{
 		"serve": a.serve, "worker": a.worker, "migrate": a.migrate, "verify": a.verify, "version": a.version,
 		"workspace create": a.workspaceCreate, "agent create": a.agentCreate,
-		"audit export": a.auditExport, "receipt verify": a.receiptVerify,
+		"audit export": a.auditExport, "audit resume": a.auditResume, "receipt verify": a.receiptVerify,
 		"import-v1": a.importV1, "demo": a.demo,
 	}
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {

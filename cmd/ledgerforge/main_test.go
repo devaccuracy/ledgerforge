@@ -203,6 +203,21 @@ func TestAuditExport(t *testing.T) {
 	}
 }
 
+func TestAuditResume(t *testing.T) {
+	c := newCLI()
+	c.want(t, 2, "audit", "resume")
+	c.fake.Results["ResumeSealing"] = domain.SealingResume{Problem: "the chain went back", RememberedSeq: 9, RememberedHash: "aa", CurrentSeq: 4, CurrentHash: "bb"}
+	c.want(t, 0, "audit", "resume", "--workspace", "wsp_1")
+	for _, want := range []string{"the chain went back", "event 9, hash aa", "event 4, hash bb"} {
+		if !strings.Contains(c.out.String(), want) {
+			t.Errorf("%q is missing from %s", want, &c.out)
+		}
+	}
+	if call, ok := c.fake.Last("ResumeSealing"); !ok || call.Actor.WorkspaceID != "wsp_1" {
+		t.Errorf("%+v", call)
+	}
+}
+
 func TestSplitReceipts(t *testing.T) {
 	for in, want := range map[string]int{`{"version":"x"}`: 1, `[{},{}]`: 2, `{"data":[{}],"next_cursor":""}`: 1, `[]`: 0, `{"data":[]}`: 0, `{"data":[{}],"event":{}}`: 0, `x`: 0, ``: 0} {
 		got, err := splitReceipts([]byte(in))

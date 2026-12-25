@@ -201,6 +201,31 @@ func (a *app) auditExport(ctx context.Context, args []string) error {
 	return printJSON(a, all)
 }
 
+// auditResume is the only way to end a sealing stop.
+func (a *app) auditResume(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("audit resume", flag.ContinueOnError)
+	workspace := fs.String("workspace", "", "workspace ID (required)")
+	if _, err := a.parse(fs, args, 0); err != nil {
+		return err
+	}
+	if *workspace == "" {
+		return usageError("--workspace is required")
+	}
+	s, _, _, err := a.connect(ctx)
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	r, err := s.audit.ResumeSealing(ctx, operator(*workspace))
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(a.stdout, "problem:    %s\nstopped at: %s\nremembered: event %d, hash %s\nnow:        event %d, hash %s\n",
+		r.Problem, r.StoppedAt.Format("2006-01-02T15:04:05Z07:00"), r.RememberedSeq, r.RememberedHash, r.CurrentSeq, r.CurrentHash)
+	fmt.Fprintln(a.stderr, "Sealing resumes on the chain that the database has now. An audit.resumed event records this.")
+	return nil
+}
+
 type stringList []string
 
 func (l *stringList) String() string     { return strings.Join(*l, ",") }
