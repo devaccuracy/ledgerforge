@@ -143,6 +143,13 @@ func amounts(p map[string]*jsonschema.Schema) {
 func paging(p map[string]*jsonschema.Schema) {
 	lo, hi := 1.0, 100.0
 	p["limit"].Minimum, p["limit"].Maximum = &lo, &hi
+	// An empty filter would mean no filter. The empty cursor is the first page.
+	one := 1
+	for name, schema := range p {
+		if schema.Type == "string" && name != "cursor" {
+			schema.MinLength = &one
+		}
+	}
 }
 
 var no = false
