@@ -151,21 +151,16 @@ func (s *Service) preview(ctx context.Context, tx pgx.Tx, a domain.Actor, d *dra
 	if err != nil {
 		return err
 	}
-	mayRead := a.Can(domain.ScopeLedgerRead)
-	if mayRead {
+	if a.Can(domain.ScopeLedgerRead) {
 		for _, id := range ids {
 			acc := b.accounts[id]
 			p.Effects = append(p.Effects, domain.AccountEffect{AccountID: id, Asset: acc.asset, Before: acc.counter})
 		}
 	}
-	err = d.apply(b, p.Policy.Decision, now)
+	err = d.apply(a, b, p.Policy.Decision, now)
 	for i := range p.Effects {
 		p.Effects[i].After = b.accounts[p.Effects[i].AccountID].counter
 	}
 	p.Status = d.t.Status
-	if e, ok := errors.AsType[*domain.Error](err); ok && e.Code == domain.CodeInsufficientFunds && !mayRead {
-		return domain.E(e.Status, e.Code, "account %s does not have the funds for this transfer", e.Details["account_id"]).
-			With("account_id", e.Details["account_id"]).With("requested", e.Details["requested"])
-	}
 	return err
 }

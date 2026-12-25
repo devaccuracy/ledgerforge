@@ -70,7 +70,7 @@ func (s *Service) tryPerform(ctx context.Context, tx pgx.Tx, a domain.Actor, dra
 	}
 	for i, d := range drafts {
 		d.t.AdmissionID = admissions[i].ID
-		if err := d.apply(b, admissions[i].Decision, now); err != nil {
+		if err := d.apply(a, b, admissions[i].Decision, now); err != nil {
 			return atIndex(err, d.index)
 		}
 	}
@@ -164,8 +164,18 @@ func outcomeError(o domain.PolicyOutcome) *domain.Error {
 	return &domain.Error{Code: o.Code, Message: o.Message, Details: o.Details, Status: http.StatusForbidden}
 }
 
+// hideFunds takes what an account has out of an error for a caller without ledger:read.
+func hideFunds(a domain.Actor, err error) error {
+	e, ok := errors.AsType[*domain.Error](err)
+	if !ok || e.Code != domain.CodeInsufficientFunds || a.Can(domain.ScopeLedgerRead) {
+		return err
+	}
+	return domain.E(e.Status, e.Code, "account %s does not have the funds for this transfer", e.Details["account_id"]).
+		With("account_id", e.Details["account_id"]).With("requested", e.Details["requested"])
+}
+
 // apply decides the draft's status and moves its money in b.
-func (d *draft) apply(b *book, decision domain.Decision, now time.Time) error {
+func (d *draft) apply(a domain.Actor, b *book, decision domain.Decision, now time.Time) error {
 	t := &d.t
 	t.UpdatedAt = now
 	if d.scheduled() {
@@ -182,6 +192,7 @@ func (d *draft) apply(b *book, decision domain.Decision, now time.Time) error {
 		t.Status, t.SettledAt, bucket = domain.StatusPosted, &now, posted
 	}
 	if err := b.debitLegs(t, d.legNos, bucket, t.EffectiveAt); err != nil {
+		err = hideFunds(a, err)
 		if e, ok := errors.AsType[*domain.Error](err); ok && e.Code == domain.CodeInsufficientFunds && t.Status == domain.StatusAwaitingApproval {
 			e.Message += ". This transfer needs approval, and waiting for it reserves the funds, so every source must already have them; money that arrives through another leg does not count"
 		}

@@ -1,6 +1,7 @@
 package ledger_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -134,5 +135,68 @@ func TestScheduledPaymentsOfPeople(t *testing.T) {
 	wantStatus(t, e.get(reader.ID), domain.StatusPosted)
 	for _, tr := range []domain.Transfer{frozen, revoked, limited} {
 		wantStatus(t, e.get(tr.ID), domain.StatusFailed)
+	}
+}
+
+// Whoever may pay but not read the ledger must not learn a balance from a refusal.
+func TestRefusalsDoNotShowBalances(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	engine := policy.New(e.db)
+	svc := ledger.New(e.db, engine)
+	engine.UseSettler(svc)
+	src, dst := e.funded(777), e.account("0")
+	mover := func(approvalAbove int64, scopes ...string) domain.Actor {
+		a := storetest.Actor(t, e.db, e.ws, domain.PrincipalService, nil, append(scopes, domain.ScopeTransfersWrite)...)
+		_, err := engine.PutPolicy(e.ctx, domain.Actor{Operator: true, WorkspaceID: e.ws}, a.Principal.ID,
+			domain.PolicyDocument{Rules: []domain.Rule{{Asset: "USD", ApprovalAbove: amt(approvalAbove)}}}, nil)
+		must(t, err)
+		return a
+	}
+	const plenty = 1_000_000
+	for name, c := range map[string]struct {
+		actor domain.Actor
+		reads bool
+	}{
+		"writer":                 {mover(plenty), false},
+		"writer, needs approval": {mover(4000), false},
+		"reader":                 {mover(plenty, domain.ScopeLedgerRead), true},
+	} {
+		own, _, err := svc.CreateTransfer(e.ctx, c.actor, transfer(src, dst, 10))
+		must(t, err)
+		e.create(transfer(dst, src, 3)) // so that 7 are left, too few to reverse 10
+		_, _, create := svc.CreateTransfer(e.ctx, c.actor, transfer(src, dst, 5000))
+		_, batch := svc.CreateBatch(e.ctx, c.actor, []domain.CreateTransfer{transfer(src, dst, 1), transfer(src, dst, 5000)})
+		_, _, reverse := svc.ReverseTransfer(e.ctx, c.actor, own.ID, domain.ReverseTransfer{Reference: own.ID})
+		p, err := svc.PreviewTransfer(e.ctx, c.actor, transfer(src, dst, 5000))
+		must(t, err)
+		for path, err := range map[string]error{"create": create, "batch": batch, "reverse": reverse, "preview": p.Error} {
+			got := wantCode(t, err, domain.CodeInsufficientFunds)
+			_, available := got.Details["available"]
+			_, floor := got.Details["floor"]
+			if available != c.reads || floor != c.reads || strings.Contains(got.Message, " available") != c.reads {
+				t.Errorf("%s by a %s: %s %v", path, name, got.Message, got.Details)
+			}
+			if got.Details["account_id"] == nil || got.Details["requested"] == nil || path == "batch" && got.Details["index"] != 1 {
+				t.Errorf("%s by a %s lacks details: %v", path, name, got.Details)
+			}
+		}
+		_, _, err = svc.ReverseTransfer(e.ctx, c.actor, own.ID, domain.ReverseTransfer{Reference: "part-" + own.ID, Legs: []domain.LegAmount{leg(0, 7)}})
+		must(t, err)
+	}
+
+	// The worker stores only a code, in the transfer and its event.
+	late := transfer(src, dst, 5000)
+	late.ExecuteAt = in(time.Minute)
+	tr, _, err := svc.CreateTransfer(e.ctx, mover(plenty), late)
+	must(t, err)
+	e.elapse()
+	_, err = svc.RunDue(e.ctx, 10)
+	must(t, err)
+	var stored string
+	must(t, e.db.Pool.QueryRow(e.ctx, `SELECT failure_code || (SELECT string_agg(payload::text, '') FROM lf.events WHERE subject_id = $1)
+		|| (SELECT count(*) FROM lf.admissions WHERE transfer_id = $1) FROM lf.transfers WHERE id = $1`, tr.ID).Scan(&stored))
+	if !strings.HasPrefix(stored, string(domain.CodeInsufficientFunds)) || strings.Contains(stored, "available") || strings.Contains(stored, "floor") {
+		t.Errorf("stored failure: %s", stored)
 	}
 }

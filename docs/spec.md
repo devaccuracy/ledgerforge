@@ -75,8 +75,10 @@ schema in `internal/store/migrations` defines storage. If they disagree, fix the
   the original destination below its floor only if that account's floor allows it. An agent may
   reverse, or preview reversing, only transfers it may settle: its own and those of its descendants.
 - **Preview** runs the same decisions and changes nothing. `effects`, the balances before and after,
-  is filled only for a caller with `ledger:read`, and is empty when policy refuses. Without that scope an
-  `insufficient_funds` error in a preview names the account but not what it has.
+  is filled only for a caller with `ledger:read`, and is empty when policy refuses.
+- **Balances in errors.** Without `ledger:read`, an `insufficient_funds` error names the account but not
+  what it has or its floor, for a preview, transfer, batch or reversal, over HTTP and MCP alike. A
+  scheduled transfer that fails stores only the code.
 - **Expiry.** A hold past `expires_at` is released by the worker and cannot be captured, even
   if the worker has not run yet. The worker handles expiries before scheduled transfers.
 - **Scheduled transfers** are admitted at execution, under the policy and scopes in force then. A
