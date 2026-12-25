@@ -91,8 +91,19 @@ type AdmissionRequest struct {
 // Admitter decides whether a principal may move money. Implemented by internal/policy,
 // used by internal/ledger.
 type Admitter interface {
+	// Authority loads a principal as an actor holding only the scopes it has right now, after
+	// intersecting its whole delegation path. A principal revoked anywhere on the path gives
+	// policy_denied. The ledger calls it before acting for someone who is not present, as when
+	// a scheduled transfer comes due.
+	Authority(ctx context.Context, tx pgx.Tx, workspaceID, principalID string) (Actor, error)
+
 	// Preview evaluates the request without locking, charging or writing.
 	Preview(ctx context.Context, q Querier, req AdmissionRequest) (PolicyOutcome, error)
+
+	// LockBudgets takes, in primary key order, every policy_usage row that admitting all of reqs
+	// will touch. A batch calls it once before its first Admit: locking transfer by transfer
+	// would go backwards in the lock order and deadlock with other batches.
+	LockBudgets(ctx context.Context, tx pgx.Tx, reqs []AdmissionRequest) error
 
 	// Admit runs inside the transfer's transaction. It locks and charges the budget of every
 	// principal in the delegation path and records the admission. Operators, and services
@@ -106,11 +117,22 @@ type Admitter interface {
 
 	// RecordDenial persists a refused admission and its policy.denied event in its own
 	// transaction, because the transfer's transaction has rolled back.
+	// For an operator that names no person it writes only the event.
 	RecordDenial(ctx context.Context, req AdmissionRequest, denial *Error) error
 
+	// RecordDenialTx is RecordDenial inside the caller's transaction, for a refusal that is
+	// stored together with its consequence, such as a scheduled transfer that fails.
+	RecordDenialTx(ctx context.Context, tx pgx.Tx, req AdmissionRequest, denial *Error) error
+
 	// CheckSettle runs before a hold is captured: the initiator's path and the actor's path
-	// must not be frozen, the workspace must not be halted, and no approval may be pending.
+	// must not be frozen, the workspace must not be halted, no approval may be pending, and
+	// CheckRelease must pass.
 	CheckSettle(ctx context.Context, tx pgx.Tx, transfer Transfer, actor Actor) error
+
+	// CheckRelease runs before a hold is released on request. A principal of kind agent may
+	// settle only transfers started by itself or by its descendants, otherwise policy_denied.
+	// Freezes and halts do not block a release.
+	CheckRelease(ctx context.Context, tx pgx.Tx, transfer Transfer, actor Actor) error
 
 	// Release returns unused budget when held funds are released. released is keyed by asset.
 	// final is true when nothing remains held; the transfer count is returned only if no part

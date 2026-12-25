@@ -60,13 +60,24 @@ schema in `internal/store/migrations` defines storage. If they disagree, fix the
   `capture_exceeds_hold` (422). A capture with `keep_open` must carry a `reference`, unique per
   transfer. Repeating it returns the transfer as it is now without capturing again; different
   legs under the same reference give `reference_conflict` (409).
+- **Who may settle.** An agent may capture or release only transfers started by itself or its
+  descendants, otherwise `policy_denied`. Services and people with `transfers:write` may settle any.
+- **Effective time.** Entries carry the transfer's `effective_at` when it posts at once. A capture
+  is always effective when it happens. A transfer posted by an approval is effective at the time of
+  the decision, unless the caller backdated it by more than the allowed clock skew. So an entry's
+  `effective_at` is either its transfer's or the `occurred_at` of the event that moved the funds.
+- **Waiting reserves funds.** A transfer that passes money through an empty account in one step
+  cannot wait for approval, because each source must have the funds to reserve. It is refused with
+  `insufficient_funds`, and the message says so.
 - **Reversal** is a new transfer with source and destination swapped, linked by `reverses_id`,
   and is subject to the caller's policy. The total reversed per leg cannot exceed what was
   captured (`reversal_exceeds_posted`, 422). Reversals cannot be reversed. A reversal may take
   the original destination below its floor only if that account's floor allows it.
 - **Expiry.** A hold past `expires_at` is released by the worker and cannot be captured, even
   if the worker has not run yet.
-- **Scheduled transfers** are admitted by policy at execution, under the policy in force then.
+- **Scheduled transfers** are admitted at execution, under the policy and scopes in force then. A
+  transfer whose initiator lost `transfers:write`, or is frozen, or whose workspace is halted at that
+  moment fails for good, and the refusal is recorded in the same transaction.
 - **Batch** is one database transaction. One failure rolls back everything, and the error's
   details carry `index`. Policy denials in a batch are still recorded.
 - Transactions follow the lock order in `internal/domain/ports.go`.
