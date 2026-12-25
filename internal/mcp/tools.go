@@ -95,9 +95,10 @@ type partIn struct {
 }
 
 type captureIn struct {
-	ID       string   `json:"id" jsonschema:"the held transfer's ID"`
-	Legs     []partIn `json:"legs,omitempty" jsonschema:"how much to pay per leg; leave out to pay everything that is held"`
-	KeepOpen bool     `json:"keep_open,omitempty" jsonschema:"true keeps the rest reserved for a later capture; by default the rest is released"`
+	ID        string   `json:"id" jsonschema:"the held transfer's ID"`
+	Reference string   `json:"reference" jsonschema:"a unique name you choose for this capture, for example shipment-1. It lets you repeat the call safely when you do not know whether it worked; a further capture of the same transfer needs a new one"`
+	Legs      []partIn `json:"legs,omitempty" jsonschema:"how much to pay per leg; leave out to pay everything that is held"`
+	KeepOpen  bool     `json:"keep_open,omitempty" jsonschema:"true keeps the rest reserved for a later capture; by default the rest is released"`
 }
 
 type reverseIn struct {
@@ -231,22 +232,23 @@ var tools = []tool{
 	define(mcp.Tool{Name: "create_transfer", Annotations: writing("Make a payment"),
 		Description: "Move money from one account to another, or reserve it with mode hold. amount is minor units as a string; 1250 is 12.50 USD. " +
 			"A rationale is required. If outcome is approval_required, no money has moved: the funds are reserved until a person decides, so do not create the payment again. " +
-			"After an error or timeout, repeat the call with the same reference and details; it cannot pay twice."}, true, amounts, createTransfer),
+			"After an error or timeout, repeat the call with the same reference and details; it cannot pay twice."}, true, amounts, createTransfer).retrying(retryReference),
 	define(mcp.Tool{Name: "capture_transfer", Annotations: writing("Pay a held transfer"),
 		Description: "Pay some or all of a transfer whose status is held. Whatever you do not capture is released, unless keep_open is true. " +
-			"amount is minor units as a string; 1250 is 12.50 USD. Do not repeat a partial capture with keep_open without checking get_transfer first, because each call pays."}, true,
+			"amount is minor units as a string; 1250 is 12.50 USD. A reference is always required, because without one a repeated call could pay again: " +
+			"after an error or timeout, repeat the call with the same reference and details, and it cannot pay twice."}, true,
 		amounts,
 		func(ctx context.Context, c *caller, in captureIn) (any, error) {
 			legs, err := parts(in.Legs)
 			if err != nil {
 				return nil, err
 			}
-			t, err := c.Ledger.CaptureTransfer(ctx, c.actor, in.ID, domain.CaptureTransfer{Legs: legs, KeepOpen: in.KeepOpen})
+			t, err := c.Ledger.CaptureTransfer(ctx, c.actor, in.ID, domain.CaptureTransfer{Reference: in.Reference, Legs: legs, KeepOpen: in.KeepOpen})
 			if err != nil {
 				return nil, err
 			}
 			return outcome(t, false), nil
-		}),
+		}).retrying(retryReference),
 	define(mcp.Tool{Name: "release_transfer", Annotations: writing("Cancel a payment that has not been made"),
 		Description: "Cancel a transfer that is held, scheduled or awaiting approval, and free its funds. No money moves. For a posted transfer use reverse_transfer."}, true,
 		describeID("the transfer's ID"),
@@ -256,19 +258,10 @@ var tools = []tool{
 				return nil, err
 			}
 			return outcome(t, false), nil
-		}),
+		}).retrying(retryRelease),
 	define(mcp.Tool{Name: "reverse_transfer", Annotations: writing("Return a payment"),
 		Description: "Send back some or all of a posted transfer as a new transfer in the opposite direction. The reversal follows your policy, so it can also be refused or need approval " +
-			"(outcome approval_required: a person must decide). amount is minor units as a string; 1250 is 12.50 USD. A rationale is required."}, true, amounts, reverseTransfer),
-}
-
-func init() {
-	// Capturing twice with keep_open pays twice, so it is not idempotent.
-	for _, t := range tools {
-		if t.def.Name == "capture_transfer" {
-			t.def.Annotations.IdempotentHint = false
-		}
-	}
+			"(outcome approval_required: a person must decide). amount is minor units as a string; 1250 is 12.50 USD. A rationale is required."}, true, amounts, reverseTransfer).retrying(retryReference),
 }
 
 func describeID(text string) func(map[string]*jsonschema.Schema) {

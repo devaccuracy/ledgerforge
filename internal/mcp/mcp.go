@@ -35,7 +35,7 @@ const instructions = `LedgerForge is a double-entry ledger. You act with your ow
 
 Amounts are strings of minor units: with an asset of scale 2, "1250" is 12.50 USD. Never send decimals. whoami lists each asset's scale.
 Start with whoami to see your remaining budget. Before paying, use find_accounts for the account IDs and preview_transfer to check the result.
-Each payment needs a reference you choose. If a call fails or times out, repeat it with the same reference and the same details: it can never pay twice.
+Each payment, capture and reversal needs a reference you choose. If create_transfer, capture_transfer or reverse_transfer fails or times out, repeat it with the same reference and the same details: it can never pay twice. After release_transfer fails, check with get_transfer first.
 If a payment needs approval, a person decides. You cannot approve it, and splitting or repeating it does not avoid approval.`
 
 // New returns the MCP endpoint. It is stateless: every request is authenticated and gets a
@@ -76,7 +76,15 @@ type caller struct {
 type tool struct {
 	def    *mcp.Tool
 	writes bool
-	run    func(context.Context, *caller, json.RawMessage) (any, error)
+	// retry is the advice after a failure that leaves the result unknown. Empty means that the
+	// tool changes nothing.
+	retry string
+	run   func(context.Context, *caller, json.RawMessage) (any, error)
+}
+
+func (t tool) retrying(advice string) tool {
+	t.retry = advice
+	return t
 }
 
 // refusal is what an agent sees when a call does not succeed.
@@ -105,7 +113,7 @@ func (c *caller) handler(t tool) mcp.ToolHandler {
 			if e.Status >= 500 || e.Status == 0 {
 				c.Logger.Error("tool failed", "tool", t.def.Name, "actor_id", c.actor.ID(), "error", err.Error())
 			}
-			if body, err = json.Marshal(refuse(e)); err != nil {
+			if body, err = json.Marshal(refuse(e, t.next(e.Code))); err != nil {
 				return nil, errors.New("the refusal could not be encoded")
 			}
 		}
@@ -130,14 +138,10 @@ func (c *caller) call(ctx context.Context, t tool, args json.RawMessage) (out an
 	return t.run(ctx, c, args)
 }
 
-func refuse(e *domain.Error) refusal {
+func refuse(e *domain.Error, next string) refusal {
 	details := e.Details
 	if details == nil {
 		details = map[string]any{}
-	}
-	next, ok := nextSteps[e.Code]
-	if !ok {
-		next = "Read the message, and ask a person if you cannot resolve it."
 	}
 	return refusal{Error: refusalError{Code: e.Code, Message: e.Message, Details: details}, Next: next}
 }

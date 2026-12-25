@@ -62,6 +62,9 @@ func outcome(t domain.Transfer, replayed bool) outcomeOut {
 	if t.Status == domain.StatusAwaitingApproval {
 		out.Outcome = string(domain.DecisionApprovalRequired)
 	}
+	if partlyPaid(t) != "" {
+		out.Outcome = "partly_paid"
+	}
 	return out
 }
 
@@ -117,14 +120,16 @@ func preview(ctx context.Context, c *caller, in previewIn) (any, error) {
 	out := previewOut{Preview: p, Next: "Nothing was paid or reserved. Call create_transfer to make the payment."}
 	switch {
 	case p.Error != nil:
-		out.Next = "Nothing was paid. " + refuse(p.Error).Next
+		out.Next = "Nothing was paid. " + previewNext(p.Error.Code)
 	case !p.WouldSucceed && p.Policy.Decision == domain.DecisionDenied:
-		out.Next = "Nothing was paid. " + refuse(&domain.Error{Code: p.Policy.Code}).Next
+		out.Next = "Nothing was paid. " + previewNext(p.Policy.Code)
 	case p.Policy.Decision == domain.DecisionApprovalRequired:
 		out.Next = "Nothing was paid or reserved. If you call create_transfer, the funds are reserved and a person must approve before any money moves."
 	}
 	return out, nil
 }
+
+func previewNext(code domain.Code) string { return tool{}.next(code) }
 
 func (in transferIn) request() (domain.CreateTransfer, error) {
 	out := domain.CreateTransfer{Reference: in.Reference, Description: in.Description, Mode: domain.TransferMode(in.Mode),

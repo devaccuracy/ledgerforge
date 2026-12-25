@@ -328,7 +328,7 @@ func TestEveryPolicyCodeHasAdvice(t *testing.T) {
 func TestWhoami(t *testing.T) {
 	f := setup(t)
 	remaining := domain.NewAmount(70)
-	f.fake.Results["EffectivePolicy"] = domain.EffectivePolicy{PrincipalID: "prn_writer", Budgets: []domain.BudgetWindow{{Asset: "USD", Window: "day", Remaining: &remaining}}}
+	f.fake.Results["EffectivePolicy"] = domain.EffectivePolicy{PrincipalID: "prn_writer", Document: domain.PolicyDocument{Rules: []domain.Rule{{Asset: "USD"}}}, Budgets: []domain.BudgetWindow{{Asset: "USD", Window: "day", Remaining: &remaining}}}
 	f.fake.Results["ListAssets"] = []domain.Asset{{Code: "USD", Scale: 2}}
 	r := f.call(f.session("writer"), "whoami", nil)
 	for _, want := range []string{`"remaining":"70"`, `"scale":2`, `"can_pay":true`, `"prn_writer"`} {
@@ -359,8 +359,8 @@ func TestOtherTools(t *testing.T) {
 		{"get_transfer", map[string]any{"id": "ref:inv-1"}, "GetTransfer", []any{"ref:inv-1"}},
 		{"list_approvals", map[string]any{"status": "pending"}, "ListApprovals", []any{domain.ApprovalFilter{ListOptions: page, Status: domain.ApprovalPending}}},
 		{"get_audit_status", nil, "Status", nil},
-		{"capture_transfer", map[string]any{"id": "trf_1", "legs": []any{map[string]any{"leg": 0, "amount": "5"}}, "keep_open": true}, "CaptureTransfer",
-			[]any{"trf_1", domain.CaptureTransfer{Legs: []domain.LegAmount{{Amount: domain.NewAmount(5)}}, KeepOpen: true}}},
+		{"capture_transfer", map[string]any{"id": "trf_1", "reference": "cap-1", "legs": []any{map[string]any{"leg": 0, "amount": "5"}}, "keep_open": true}, "CaptureTransfer",
+			[]any{"trf_1", domain.CaptureTransfer{Reference: "cap-1", Legs: []domain.LegAmount{{Amount: domain.NewAmount(5)}}, KeepOpen: true}}},
 		{"release_transfer", map[string]any{"id": "trf_1"}, "ReleaseTransfer", []any{"trf_1"}},
 		{"reverse_transfer", map[string]any{"id": "trf_1", "reference": "rev", "rationale": "r"}, "ReverseTransfer", []any{"trf_1", domain.ReverseTransfer{Reference: "rev", Intent: intent}}},
 	} {
