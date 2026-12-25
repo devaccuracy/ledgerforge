@@ -177,8 +177,14 @@ step the ancestor nearest the root is reported:
 
 ## Audit
 
-- Every state change appends an event in the same transaction (`store.Append`).
-- The sealer gives each event the next `seq` in its workspace's chain. Order is sealing order.
+- Every change to a transfer, approval, account, ledger, asset, principal, key, policy, webhook endpoint
+  or halt appends an event in the same transaction (`store.Append`), and so does every refusal by
+  policy. Budget use, `last_used_at` and webhook deliveries change without an event of their own.
+- Events are sealed in the order in which they were written (`pos`), which for changes to one row is the
+  order of the changes, whatever the servers' clocks say. The sealer gives each the next `seq` in its
+  workspace's chain. An event that commits late gets a later `seq`.
+- Events reach webhooks, so they carry no secret: `key.created` has a digest of the stored key hash, and
+  `webhook.created` one digest over the signing secret and the URL.
 - **Event hash:** SHA-256 over, in order, each field as an 8-byte big-endian length then its bytes:
   `ledgerforge.event.v1`, workspace_id, seq (decimal), prev_hash (32 raw bytes, zero for seq 1),
   event id, type, subject_type, subject_id, actor_id, occurred_at (RFC 3339 UTC, exactly six
@@ -187,23 +193,49 @@ step the ancestor nearest the root is reported:
   node = SHA-256(0x01 || left || right); an odd node moves up unchanged. If a signing key is
   configured, the checkpoint is signed with Ed25519 over the same length-prefixed encoding of
   `ledgerforge.checkpoint.v1`, workspace_id, from_seq, to_seq, merkle_root, head_hash, created_at.
-- **Receipt:** an event, its Merkle path and its checkpoint. Anyone can verify it offline.
-- **Verify** replays all entries against counters; checks that posted debits equal posted credits
-  per asset, that each transfer's status, legs and entries agree, and that approvals and
-  admissions match; compares transfers, accounts, principals, keys, policies, approvals, refusals and
-  the halt state with their events; then recomputes every hash, root and signature. An anchor file is
-  a list of previously exported checkpoints; any difference is a finding.
-- With a signing key or trusted key configured, an unsigned checkpoint is a finding, unless it is
-  from before `LF_UNSIGNED_BEFORE`, the time at which signing was switched on.
-- A running sealer remembers each chain head. If the database's chain goes back or changes, it logs
-  an error, stops sealing that workspace and says so in the audit status. A restart forgets this.
+- **Receipt:** an event, its Merkle path and its checkpoint. Whoever has the public key from a source
+  they trust can verify it offline. It proves that the server signed this event, not that the event is true
+  or that later ones do not change its meaning. Without a signature it proves nothing.
+- **Verify** replays all entries against counters; checks that posted debits equal posted credits per
+  asset, that each transfer's status, legs and entries agree, and that approvals and admissions match.
+  It compares transfers, when each leg's entries took effect, captures, assets, ledgers, accounts,
+  principals, keys, policies, approvals, refusals, webhook endpoints, and the workspace with its halt
+  state with their events, and budgets with their charges and the transfers behind them. Then it
+  recomputes every hash and root, and checks signatures if a key is known. An anchor file is a list of
+  previously exported checkpoints; one that is missing or differs is a finding.
+- One verification runs per workspace and two per server at a time; others get 429 with `Retry-After`.
+- **What Verify does not check**, so a change there goes unnoticed:
+  - a transfer, account or other record deleted or changed **together with its events** where they are not
+    sealed yet, or where the chain was rewritten too; see the next points
+  - forged events that are added with matching rows: the sealer seals and signs what it finds
+  - the code, details and policy version of an admission that allowed a transfer, and the time of any
+    admission that was not a refusal
+  - charges deleted together with their budget use, the hour and day a charge is counted in, and whether
+    the right principals were charged
+  - request fingerprints of transfers and captures, which decide whether a repeated request is the same
+  - `last_used_at` of keys, `updated_at` and `version` of accounts, `updated_at` of transfers, `created_at`
+    of entries, and webhook deliveries
+  - scheduling fields the workers keep for themselves, such as when to try again
+- **Signing.** With a signing key or trusted key configured, an unsigned checkpoint after a signed one is a
+  finding, and so is an unsigned newest checkpoint. A sealer that has a key and finds that a workspace's
+  newest checkpoint is unsigned appends the event `audit.signing_started`, so the next checkpoint is
+  signed. Signed checkpoints after unsigned ones without that event are a finding too. The report gives
+  `signed_from_seq`. **This does not detect a rewrite of everything before that point**, nor of a whole
+  chain whose signatures were all removed before a sealer restarted: it would start signing the result.
+  Only checkpoints kept elsewhere detect that.
+- A running sealer remembers every chain head, from its start on. If the database's chain goes back or
+  changes, it logs an error and stops sealing that workspace, and every server says so in the audit
+  status. A restart accepts the chain as it is then and forgets what was before. The stop itself is a row
+  in the same database, so whoever can change the chain can also remove it; the log line stays.
 - One response has at most 200 receipts and 4 MiB of payloads for a transfer, otherwise 413.
-- Say **tamper-evident**, never tamper-proof. Without an external anchor, someone who can rewrite
-  the whole database can also rewrite the chain. The docs must say so.
+- Say **tamper-evident**, never tamper-proof. Without an external anchor, someone who can write to the
+  database can also rewrite the chain, and a signing key does not prevent it. The docs must say so. An
+  anchor vouches for the events up to its newest checkpoint (`anchored_seq`) and for nothing later.
 
 ## Webhooks
 
-- Deliveries are created by a database trigger with the event, so none are lost.
+- Deliveries are created by a database trigger with the event, so every enabled endpoint that wants the
+  event gets one. A delivery that keeps failing is given up after the last attempt.
 - Body: `{"id","type","subject_id","actor_id","occurred_at","data"}`. Header
   `LedgerForge-Signature: t=<unix>,v1=<hex HMAC-SHA256 of "<t>.<body>">`. Secrets start `whsec_`.
 - Retry with exponential backoff and jitter, 12 attempts over about 24 hours, then `failed`.
@@ -268,9 +300,11 @@ There is no approve tool: an agent must not be able to approve.
 ## Configuration
 
 Environment only: `LF_DATABASE_URL` (required), `LF_LISTEN` (`:8420`), `LF_OPERATOR_TOKEN`,
-`LF_SIGNING_KEY` (base64 Ed25519 seed), `LF_UNSIGNED_BEFORE` (RFC 3339; see Audit), `LF_MAX_CONNS`, `LF_LOG_LEVEL`, `LF_MCP_ENABLED` (`true`),
-`LF_WEBHOOK_ALLOW_PRIVATE`, `LF_RATE_LIMIT_RPS`. `ledgerforge serve` migrates, serves HTTP and runs
-the workers. `--no-workers` and `ledgerforge worker` split them.
+`LF_SIGNING_KEY` (base64 Ed25519 seed), `LF_TRUSTED_KEYS` (comma-separated base64 Ed25519 public keys
+that `verify` and `receipt verify` also accept, such as keys retired by rotation), `LF_MAX_CONNS`,
+`LF_LOG_LEVEL`, `LF_MCP_ENABLED` (`true`), `LF_WEBHOOK_ALLOW_PRIVATE`, `LF_RATE_LIMIT_RPS` (per API key,
+and per client address for failed authentication; unset or 0 disables both).
+`ledgerforge serve` migrates, serves HTTP and runs the workers. `--no-workers` and `ledgerforge worker` split them.
 
 ## CLI
 

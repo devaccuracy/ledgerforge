@@ -2194,7 +2194,8 @@ paths:
         - Audit
       summary: Verify balances and the audit chain
       description: 'Always 200 when it could run: read `ok` and `findings`. The chain is tamper-evident. Without
-        an external anchor, somebody who can rewrite the whole database can also rewrite the chain. Scope: `audit:read`.'
+        an external anchor, somebody who can rewrite the whole database can also rewrite the chain. One verification
+        runs per workspace and two per server at a time; others get 429. Scope: `audit:read`.'
       requestBody:
         required: false
         content:
@@ -2809,8 +2810,8 @@ components:
                 floor: '0'
               request_id: req_abc
     RateLimited:
-      description: Too many requests for this key, counting those that were refused, or too many failed
-        authentications from this client address
+      description: Too many requests for this key, counting those that were refused, too many failed
+        authentications from this client address, or too many audit verifications at once
       content:
         application/json:
           schema:
@@ -4004,7 +4005,7 @@ components:
           description: Base64 Ed25519. Get it once over a channel you trust and keep it.
         sealing_stopped:
           type: string
-          description: Why this server refuses to seal more events, because the stored chain went back or changed.
+          description: Why the sealer refuses to seal more events, because the stored chain went back or changed.
     Finding:
       type: object
       required:
@@ -4033,6 +4034,7 @@ components:
         - checkpoints_checked
         - checkpoints_signed
         - checkpoints_unsigned
+        - signed_from_seq
         - pending
         - anchored
         - anchored_seq
@@ -4055,6 +4057,10 @@ components:
           type: integer
         checkpoints_unsigned:
           type: integer
+        signed_from_seq:
+          type: integer
+          description: The first event under a signature. 0 if there is none. Only a checkpoint you kept elsewhere
+            shows whether earlier events were rewritten.
         pending:
           type: integer
           description: Events that are not sealed yet. This is not a finding.

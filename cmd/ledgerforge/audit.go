@@ -85,8 +85,8 @@ func (a *app) verify(ctx context.Context, args []string) error {
 		if *asJSON {
 			continue
 		}
-		fmt.Fprintf(a.stdout, "%s: %d accounts, %d entries, %d transfers, %d events, %d checkpoints (%d signed, %d unsigned) checked; anchored up to event: %d; pending: %d; findings: %d\n",
-			r.WorkspaceID, r.Accounts, r.Entries, r.Transfers, r.Events, r.Checkpoints, r.Signed, r.Unsigned, r.AnchoredSeq, r.Pending, len(r.Findings))
+		fmt.Fprintf(a.stdout, "%s: %d accounts, %d entries, %d transfers, %d events, %d checkpoints (%d signed, %d unsigned; signed from event %d) checked; anchored up to event: %d; pending: %d; findings: %d\n",
+			r.WorkspaceID, r.Accounts, r.Entries, r.Transfers, r.Events, r.Checkpoints, r.Signed, r.Unsigned, r.SignedFromSeq, r.AnchoredSeq, r.Pending, len(r.Findings))
 		for _, f := range r.Findings {
 			fmt.Fprintf(a.stdout, "  FINDING %s %s: %s", f.Kind, f.Subject, f.Message)
 			if f.Expected != "" || f.Actual != "" {

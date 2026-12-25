@@ -84,13 +84,12 @@ func TestConfig(t *testing.T) {
 		t.Errorf("defaults %+v %v", c, err)
 	}
 	c, err = load(map[string]string{"LF_DATABASE_URL": "x", "LF_LISTEN": ":1", "LF_OPERATOR_TOKEN": strings.Repeat("a", 32), "LF_MAX_CONNS": "5",
-		"LF_LOG_LEVEL": "debug", "LF_MCP_ENABLED": "false", "LF_WEBHOOK_ALLOW_PRIVATE": "true", "LF_RATE_LIMIT_RPS": "2.5",
-		"LF_UNSIGNED_BEFORE": "2026-01-02T03:04:05Z"})
-	if err != nil || c.maxConns != 5 || c.logLevel != slog.LevelDebug || c.mcpEnabled || !c.webhookAllowPrivate || c.rateLimit != 2.5 || c.unsignedBefore.Unix() != 1767323045 {
+		"LF_LOG_LEVEL": "debug", "LF_MCP_ENABLED": "false", "LF_WEBHOOK_ALLOW_PRIVATE": "true", "LF_RATE_LIMIT_RPS": "2.5"})
+	if err != nil || c.maxConns != 5 || c.logLevel != slog.LevelDebug || c.mcpEnabled || !c.webhookAllowPrivate || c.rateLimit != 2.5 {
 		t.Errorf("values %+v %v", c, err)
 	}
 	for name, value := range map[string]string{"LF_DATABASE_URL": "", "LF_OPERATOR_TOKEN": "short-secret", "LF_MAX_CONNS": "0",
-		"LF_LOG_LEVEL": "loud", "LF_MCP_ENABLED": "maybe", "LF_RATE_LIMIT_RPS": "NaN", "LF_UNSIGNED_BEFORE": "yesterday"} {
+		"LF_LOG_LEVEL": "loud", "LF_MCP_ENABLED": "maybe", "LF_RATE_LIMIT_RPS": "NaN"} {
 		env := map[string]string{"LF_DATABASE_URL": "x"}
 		env[name] = value
 		if _, err := load(env); err == nil || !strings.Contains(err.Error(), name) || strings.Contains(err.Error(), "short-secret") {

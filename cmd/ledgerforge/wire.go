@@ -23,7 +23,7 @@ func wire(db *store.DB, c config) (services, error) {
 		}
 	}
 	auditor := audit.New(db, signer)
-	auditor.AllowUnsignedBefore(c.unsignedBefore)
+	auditor.Trust(trusted...)
 	agents := policy.New(db)
 	transfers := ledger.New(db, agents)
 	agents.UseSettler(transfers)
