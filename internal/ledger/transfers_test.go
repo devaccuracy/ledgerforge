@@ -287,13 +287,12 @@ func TestBatch(t *testing.T) {
 	_, err = e.svc.CreateBatch(e.ctx, e.actor, make([]domain.CreateTransfer, 501))
 	wantCode(t, err, domain.CodeInvalidRequest)
 
-	e.fake.requireApproval()
+	e.fake.allow()
 	big := make([]domain.CreateTransfer, 500)
 	open := e.account("")
 	for i := range big {
 		big[i] = transfer(open, dst, 1)
 	}
-	e.fake.allow()
 	start := time.Now()
 	out, err = e.svc.CreateBatch(e.ctx, e.actor, big)
 	must(t, err)
