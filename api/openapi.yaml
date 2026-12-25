@@ -21,7 +21,8 @@ info:
     **Lists** are newest first. Send `next_cursor` back as `cursor` until it is empty.
 
     **Retries.** Reads are safe to repeat. Creating, capturing and reversing are safe to repeat with
-    the same `reference`.
+    the same `reference`, also after a 503 or a lost connection. Requests have a deadline of 15 seconds;
+    batches have 30 seconds, receipts one minute and verification four and a half minutes.
 servers:
   - url: http://localhost:8420
 security:
@@ -93,6 +94,38 @@ paths:
                 status: ready
         '503':
           $ref: '#/components/responses/Unavailable'
+  /metrics:
+    get:
+      operationId: getMetrics
+      tags:
+        - System
+      summary: Metrics for Prometheus
+      description: Request counts and latency of this server, its connection pool, and work that is waiting.
+        Needs the operator token. While the database is down, `ledgerforge_database_up` is 0 and the
+        values read from it are missing.
+      security:
+        - operatorToken: []
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            text/plain:
+              schema:
+                type: string
+                description: Prometheus text format 0.0.4.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
   /v2/me:
     get:
       operationId: getMe
@@ -160,6 +193,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/workspace:
     get:
       operationId: getWorkspace
@@ -187,6 +222,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/workspace/halt:
     post:
       operationId: haltWorkspace
@@ -223,6 +260,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/workspace/resume:
     post:
       operationId: resumeWorkspace
@@ -250,6 +289,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/assets:
     get:
       operationId: listAssets
@@ -288,6 +329,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/assets/{code}:
     put:
       operationId: putAsset
@@ -343,6 +386,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/ledgers:
     post:
       operationId: createLedger
@@ -378,6 +423,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
     get:
       operationId: listLedgers
       tags:
@@ -418,6 +465,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/ledgers/{id}:
     get:
       operationId: getLedger
@@ -453,6 +502,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/accounts:
     post:
       operationId: createAccount
@@ -492,6 +543,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
     get:
       operationId: listAccounts
       tags:
@@ -553,6 +606,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/accounts/{id}:
     get:
       operationId: getAccount
@@ -589,6 +644,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
     patch:
       operationId: updateAccount
       tags:
@@ -634,6 +691,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/accounts/{id}/balances:
     get:
       operationId: getBalances
@@ -678,6 +737,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/accounts/{id}/entries:
     get:
       operationId: listEntries
@@ -727,6 +788,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/transfers:
     post:
       operationId: createTransfer
@@ -816,6 +879,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
     get:
       operationId: listTransfers
       tags:
@@ -888,6 +953,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/transfers/{id}:
     get:
       operationId: getTransfer
@@ -924,6 +991,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/transfers/preview:
     post:
       operationId: previewTransfer
@@ -961,6 +1030,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/transfers/batch:
     post:
       operationId: createTransferBatch
@@ -1033,6 +1104,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/transfers/{id}/capture:
     post:
       operationId: captureTransfer
@@ -1082,6 +1155,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/transfers/{id}/release:
     post:
       operationId: releaseTransfer
@@ -1119,6 +1194,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/transfers/{id}/reverse:
     post:
       operationId: reverseTransfer
@@ -1214,6 +1291,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/transfers/{id}/reverse/preview:
     post:
       operationId: previewReversal
@@ -1259,6 +1338,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/transfers/{id}/receipts:
     get:
       operationId: listReceipts
@@ -1311,6 +1392,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/agents:
     post:
       operationId: createAgent
@@ -1352,6 +1435,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
     get:
       operationId: listAgents
       tags:
@@ -1406,6 +1491,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/agents/{id}:
     get:
       operationId: getAgent
@@ -1441,6 +1528,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/agents/{id}/freeze:
     post:
       operationId: freezeAgent
@@ -1487,6 +1576,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/agents/{id}/unfreeze:
     post:
       operationId: unfreezeAgent
@@ -1525,6 +1616,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/agents/{id}/revoke:
     post:
       operationId: revokeAgent
@@ -1562,6 +1655,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/agents/{id}/keys:
     post:
       operationId: createKey
@@ -1607,6 +1702,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
     get:
       operationId: listKeys
       tags:
@@ -1652,6 +1749,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/keys/{id}:
     delete:
       operationId: revokeKey
@@ -1687,6 +1786,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/agents/{id}/policy:
     get:
       operationId: getPolicy
@@ -1722,6 +1823,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
     put:
       operationId: putPolicy
       tags:
@@ -1769,6 +1872,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
     delete:
       operationId: deletePolicy
       tags:
@@ -1796,6 +1901,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/agents/{id}/effective-policy:
     get:
       operationId: getEffectivePolicy
@@ -1831,6 +1938,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/admissions:
     get:
       operationId: listAdmissions
@@ -1881,6 +1990,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/approvals:
     get:
       operationId: listApprovals
@@ -1931,6 +2042,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/approvals/{id}:
     get:
       operationId: getApproval
@@ -1966,6 +2079,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/approvals/{id}/approve:
     post:
       operationId: approveTransfer
@@ -2014,6 +2129,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/approvals/{id}/reject:
     post:
       operationId: rejectTransfer
@@ -2062,6 +2179,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/events:
     get:
       operationId: listEvents
@@ -2119,6 +2238,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/audit/status:
     get:
       operationId: getAuditStatus
@@ -2146,6 +2267,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/audit/checkpoints:
     get:
       operationId: listCheckpoints
@@ -2187,6 +2310,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/audit/verify:
     post:
       operationId: verifyAudit
@@ -2233,6 +2358,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/webhooks:
     post:
       operationId: createWebhook
@@ -2269,6 +2396,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
     get:
       operationId: listWebhooks
       tags:
@@ -2306,6 +2435,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/webhooks/{id}:
     patch:
       operationId: updateWebhook
@@ -2357,6 +2488,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/webhooks/{id}/deliveries:
     get:
       operationId: listDeliveries
@@ -2405,6 +2538,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/webhook-deliveries/{id}/redeliver:
     post:
       operationId: redeliver
@@ -2442,6 +2577,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/operator/workspaces:
     post:
       operationId: createWorkspace
@@ -2488,6 +2625,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
     get:
       operationId: listWorkspaces
       tags:
@@ -2529,6 +2668,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v2/operator/workspaces/{id}/usage:
     get:
       operationId: getUsage
@@ -2580,6 +2721,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /mcp:
     post:
       operationId: mcp
@@ -2619,6 +2762,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '500':
           $ref: '#/components/responses/Internal'
+        '503':
+          $ref: '#/components/responses/Unavailable'
 webhooks:
   event:
     post:
@@ -2843,7 +2988,13 @@ components:
               details: {}
               request_id: req_abc
     Unavailable:
-      description: Not ready
+      description: The database cannot be reached, is too busy or did not answer in time. The message says whether
+        the request may have taken effect. Repeating a request with the same `reference` is always safe.
+      headers:
+        Retry-After:
+          description: Seconds to wait.
+          schema:
+            type: integer
       content:
         application/json:
           schema:

@@ -11,11 +11,13 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/devaccuracy/ledgerforge/v2/internal/domain"
+	"github.com/devaccuracy/ledgerforge/v2/internal/store"
 	"github.com/devaccuracy/ledgerforge/v2/internal/strictjson"
 )
 
@@ -85,6 +87,19 @@ type tool struct {
 	run   func(context.Context, *caller, json.RawMessage) (any, error)
 }
 
+// toolTimeout is shorter than the HTTP layer's limit for /mcp, so that a refusal still gets out.
+const toolTimeout = 15 * time.Second
+
+func (t tool) effect() store.Effect {
+	switch t.retry {
+	case "":
+		return store.Reads
+	case retryReference:
+		return store.WritesOnce
+	}
+	return store.Writes
+}
+
 func (t tool) retrying(advice string) tool {
 	t.retry = advice
 	return t
@@ -112,6 +127,11 @@ func (c *caller) handler(t tool) mcp.ToolHandler {
 		code := "ok"
 		if err != nil {
 			e := domain.AsError(err)
+			if e.Status == http.StatusInternalServerError {
+				if outage := store.Unavailable(err, t.effect()); outage != nil {
+					e = outage
+				}
+			}
 			code = string(e.Code)
 			if e.Status >= 500 || e.Status == 0 {
 				c.Logger.Error("tool failed", "tool", t.def.Name, "actor_id", c.actor.ID(), "error", err.Error())
@@ -138,6 +158,8 @@ func (c *caller) call(ctx context.Context, t tool, args json.RawMessage) (out an
 	if len(args) == 0 || string(args) == "null" {
 		args = json.RawMessage("{}")
 	}
+	ctx, cancel := context.WithTimeout(ctx, toolTimeout)
+	defer cancel()
 	return t.run(ctx, c, args)
 }
 

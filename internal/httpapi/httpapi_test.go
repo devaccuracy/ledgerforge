@@ -112,6 +112,7 @@ func ptr[T any](v T) *T { return &v }
 var routeCases = []routeCase{
 	{route: "GET /healthz", status: 200},
 	{route: "GET /readyz", status: 200},
+	{route: "GET /metrics", status: 200, operator: true},
 	{route: "GET /v2/me", status: 200, method: "EffectivePolicy", args: []any{"prn_all"}, noScope: true},
 	{route: "GET /v2/workspace", status: 200, method: "GetWorkspace", noScope: true},
 	{route: "POST /v2/workspace/halt", body: `{"reason":"incident"}`, status: 200, method: "HaltWorkspace", args: []any{"incident"}},
@@ -223,7 +224,7 @@ func TestRoutes(t *testing.T) {
 			if w.Code != rc.status {
 				t.Fatalf("status %d, want %d: %s", w.Code, rc.status, w.Body)
 			}
-			if rc.status != 204 && w.Header().Get("Content-Type") != "application/json" {
+			if rc.status != 204 && rc.route != "GET /metrics" && w.Header().Get("Content-Type") != "application/json" {
 				t.Errorf("content type %q", w.Header().Get("Content-Type"))
 			}
 			if rc.method != "" {

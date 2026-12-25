@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -23,6 +24,22 @@ type config struct {
 	mcpEnabled          bool
 	webhookAllowPrivate bool
 	rateLimit           float64
+}
+
+var knownVariables = []string{"LF_DATABASE_URL", "LF_LISTEN", "LF_OPERATOR_TOKEN", "LF_SIGNING_KEY", "LF_TRUSTED_KEYS", "LF_MAX_CONNS",
+	"LF_LOG_LEVEL", "LF_MCP_ENABLED", "LF_WEBHOOK_ALLOW_PRIVATE", "LF_RATE_LIMIT_RPS", "LF_V1_DATABASE_URL"}
+
+// unknownVariables returns the names, never the values, of LF_ variables that nothing reads.
+func unknownVariables(environ []string) []string {
+	var out []string
+	for _, pair := range environ {
+		name, _, _ := strings.Cut(pair, "=")
+		if strings.HasPrefix(name, "LF_") && !slices.Contains(knownVariables, name) {
+			out = append(out, name)
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func loadConfig(getenv func(string) string) (config, error) {

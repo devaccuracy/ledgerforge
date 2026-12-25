@@ -13,8 +13,10 @@ import (
 	"runtime/debug"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/devaccuracy/ledgerforge/v2/internal/domain"
+	"github.com/devaccuracy/ledgerforge/v2/internal/httpapi"
 	"github.com/devaccuracy/ledgerforge/v2/internal/store"
 )
 
@@ -45,7 +47,7 @@ Run a command with -h for its flags. Configuration comes from LF_* environment v
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	context.AfterFunc(ctx, stop) // a second signal stops the process at once
-	a := &app{getenv: os.Getenv, stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr, open: open}
+	a := &app{getenv: os.Getenv, stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr, open: open, environ: os.Environ}
 	os.Exit(a.run(ctx, os.Args[1:]))
 }
 
@@ -56,6 +58,7 @@ type services struct {
 	webhooks domain.WebhookService
 
 	ready   func(context.Context) error
+	stats   func(context.Context) ([]httpapi.Metric, error)
 	migrate func(context.Context) ([]string, error)
 	close   func()
 }
@@ -65,6 +68,8 @@ type app struct {
 	stdin          io.Reader
 	stdout, stderr io.Writer
 	open           func(context.Context, config) (services, error) // replaced in tests
+	environ        func() []string                                 // NAME=value pairs, only to find unknown names
+	requestTimeout time.Duration                                   // shortened in tests
 }
 
 func open(ctx context.Context, c config) (services, error) {
@@ -78,6 +83,7 @@ func open(ctx context.Context, c config) (services, error) {
 		return services{}, err
 	}
 	s.ready, s.migrate, s.close = db.Pool.Ping, db.Migrate, db.Close
+	s.stats = func(ctx context.Context) ([]httpapi.Metric, error) { return databaseStats(ctx, db) }
 	return s, nil
 }
 
@@ -169,10 +175,16 @@ func (a *app) parse(fs *flag.FlagSet, args []string, want int) ([]string, error)
 // connect loads the configuration and opens the services.
 func (a *app) connect(ctx context.Context) (services, config, *slog.Logger, error) {
 	c, err := loadConfig(a.getenv)
+	log := slog.New(slog.NewJSONHandler(a.stderr, &slog.HandlerOptions{Level: c.logLevel}))
+	// Before the error, because a misspelt name is often its cause.
+	if a.environ != nil {
+		for _, name := range unknownVariables(a.environ()) {
+			log.Warn("unknown environment variable; it has no effect", "name", name)
+		}
+	}
 	if err != nil {
 		return services{}, c, nil, err
 	}
-	log := slog.New(slog.NewJSONHandler(a.stderr, &slog.HandlerOptions{Level: c.logLevel}))
 	slog.SetDefault(log) // the sealer and the scheduler report background failures here
 	s, err := a.open(ctx, c)
 	return s, c, log, err

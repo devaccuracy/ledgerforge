@@ -99,7 +99,10 @@ func TestOperationsAreComplete(t *testing.T) {
 		if schema["required"] != nil && at(op, "requestBody", "required") != true {
 			t.Errorf("%s: the body has required fields, so it must be required", route)
 		}
-		want := []string{"400", "401", "403", "429", "500"}
+		want := []string{"400", "401", "403", "429", "500", "503"}
+		if strings.Contains(route, "/metrics") {
+			want = want[:5] // it answers without the database
+		}
 		if strings.Contains(route, "/healthz") || strings.Contains(route, "/readyz") {
 			want = nil
 		}

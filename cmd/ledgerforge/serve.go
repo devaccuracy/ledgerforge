@@ -34,7 +34,7 @@ func (a *app) serve(ctx context.Context, args []string) error {
 	log.Info("database ready", "migrations_applied", len(applied))
 
 	o := httpapi.Options{Ledger: s.ledger, Agents: s.agents, Audit: s.audit, Webhooks: s.webhooks,
-		Ready: s.ready, OperatorToken: c.operatorToken, RateLimit: c.rateLimit, Logger: log}
+		Ready: s.ready, Stats: s.stats, Timeout: a.requestTimeout, OperatorToken: c.operatorToken, RateLimit: c.rateLimit, Logger: log}
 	if c.mcpEnabled {
 		o.MCP = mcp.New(mcp.Options{Ledger: s.ledger, Agents: s.agents, Audit: s.audit, Actor: httpapi.ActorFrom, Logger: log, Version: versionString()})
 	}

@@ -42,12 +42,17 @@ func (b *syncBuffer) String() string {
 // startServe runs the serve command until the test ends and returns its base URL.
 func startServe(t *testing.T, env map[string]string, open func(context.Context, config) (services, error)) string {
 	t.Helper()
+	return startServeWith(t, env, &app{open: open})
+}
+
+func startServeWith(t *testing.T, env map[string]string, a *app, flags ...string) string {
+	t.Helper()
 	env["LF_LISTEN"] = "127.0.0.1:0"
 	log := &syncBuffer{}
-	a := &app{getenv: func(k string) string { return env[k] }, stdout: io.Discard, stderr: log, open: open}
+	a.getenv, a.stdout, a.stderr = func(k string) string { return env[k] }, io.Discard, log
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan int, 1)
-	go func() { done <- a.run(ctx, []string{"serve"}) }()
+	go func() { done <- a.run(ctx, append([]string{"serve"}, flags...)) }()
 	t.Cleanup(func() {
 		stop()
 		if code := <-done; code != exitOK {

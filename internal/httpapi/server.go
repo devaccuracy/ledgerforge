@@ -3,10 +3,12 @@
 package httpapi
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -19,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/devaccuracy/ledgerforge/v2/internal/domain"
+	"github.com/devaccuracy/ledgerforge/v2/internal/store"
 	"github.com/devaccuracy/ledgerforge/v2/internal/strictjson"
 )
 
@@ -31,12 +34,17 @@ type Options struct {
 
 	// Ready reports whether the database can be used. Nil means always ready.
 	Ready func(context.Context) error
+	// Stats returns the values of GET /metrics that come from the database. It may return some
+	// of them together with an error.
+	Stats func(context.Context) ([]Metric, error)
 	// OperatorToken enables operator access. Tokens under MinOperatorToken are ignored.
 	OperatorToken string
 	// RateLimit is requests per second for each API key, with bursts of twice that. Failed
 	// authentication has the same limit per client address. 0 disables both.
 	RateLimit float64
 	Logger    *slog.Logger
+	// Timeout bounds an ordinary request; 0 means 15 seconds. Slow routes have their own limit.
+	Timeout time.Duration
 	// MCP, if set, serves /mcp for authenticated callers, who are available from ActorFrom.
 	MCP http.Handler
 }
@@ -48,6 +56,7 @@ type server struct {
 	limiter         *limiter // per API key
 	failures        *limiter // failed authentication, per client address
 	known           *keySet
+	stats           *requestStats
 	mux             *http.ServeMux
 }
 
@@ -56,7 +65,7 @@ func New(o Options) http.Handler {
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.DiscardHandler)
 	}
-	s := &server{Options: o, mux: http.NewServeMux()}
+	s := &server{Options: o, stats: newRequestStats(), mux: http.NewServeMux()}
 	if len(o.OperatorToken) >= MinOperatorToken {
 		s.operatorEnabled, s.operatorHash = true, sha256.Sum256([]byte(o.OperatorToken))
 	}
@@ -67,7 +76,7 @@ func New(o Options) http.Handler {
 		s.mux.Handle(rt.method+" "+rt.path, s.route(rt))
 	}
 	if o.MCP != nil {
-		s.mux.Handle("/mcp", s.route(route{path: "/mcp", handle: func(c *call) error {
+		s.mux.Handle("/mcp", s.route(route{path: "/mcp", timeout: batchTimeout, effect: store.Writes, handle: func(c *call) error {
 			c.r.Body = http.MaxBytesReader(c.w, c.r.Body, maxBody)
 			o.MCP.ServeHTTP(c.w, c.r)
 			return nil
@@ -96,8 +105,18 @@ const (
 type route struct {
 	method, path string
 	access       access
+	timeout      time.Duration // 0 means Options.Timeout
+	effect       store.Effect
 	handle       func(*call) error
 }
+
+const (
+	defaultTimeout = 15 * time.Second
+	readyTimeout   = 2 * time.Second
+	batchTimeout   = 30 * time.Second
+	receiptTimeout = time.Minute
+	verifyTimeout  = 4*time.Minute + 30*time.Second // less than the server's write timeout
+)
 
 // call is one authenticated request.
 type call struct {
@@ -170,8 +189,12 @@ func (c *call) noQuery() error {
 func (s *server) route(rt route) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		info := infoFrom(r.Context())
-		info.route = rt.path
-		c := &call{w: w, r: r, ctx: r.Context()}
+		info.route, info.effect = rt.path, rt.effect
+		timeout := cmp.Or(rt.timeout, s.Timeout, defaultTimeout)
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		defer cancel()
+		r = r.WithContext(ctx)
+		c := &call{w: w, r: r, ctx: ctx}
 		if rt.access != accessPublic {
 			actor, err := s.authenticate(w, r, rt.access == accessWorkspace)
 			info.actor = actor
@@ -215,9 +238,10 @@ func charge(w http.ResponseWriter, l *limiter, key string) error {
 }
 
 type requestInfo struct {
-	id    string
-	route string
-	actor domain.Actor
+	id     string
+	route  string
+	effect store.Effect
+	actor  domain.Actor
 }
 
 type infoKey struct{}
@@ -253,9 +277,10 @@ func (s *server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 			}
 		}
 		level := slog.LevelInfo
-		if info.route == "/healthz" || info.route == "/readyz" {
+		if info.route == "/healthz" || info.route == "/readyz" || info.route == "/metrics" {
 			level = slog.LevelDebug
 		}
+		s.stats.observe(r.Method, info.route, w.status, time.Since(start))
 		s.Logger.Log(r.Context(), level, "request", "request_id", info.id, "method", r.Method, "route", info.route,
 			"status", w.status, "duration_ms", time.Since(start).Milliseconds(),
 			"workspace_id", info.actor.WorkspaceID, "actor_id", info.actor.ID(), "key_id", info.actor.KeyID)
@@ -303,9 +328,14 @@ func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	if e.Status < 400 || e.Status > 599 {
 		e = domain.Internal(err)
 	}
+	if e.Status == http.StatusInternalServerError {
+		if outage := store.Unavailable(err, info.effect); outage != nil {
+			e = outage
+		}
+	}
 	if e.Status >= 500 {
 		level := slog.LevelError
-		if r.Context().Err() != nil {
+		if errors.Is(r.Context().Err(), context.Canceled) {
 			level = slog.LevelInfo // the client left; its cancelled query is not a fault
 		}
 		s.Logger.Log(r.Context(), level, "request failed", "request_id", info.id, "route", info.route, "code", string(e.Code), "error", err.Error())
@@ -317,7 +347,11 @@ func (s *server) sendError(w http.ResponseWriter, info *requestInfo, e *domain.E
 	if e.Status == http.StatusUnauthorized {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="ledgerforge"`)
 	}
-	if wait, ok := e.Details["retry_after_seconds"].(int); ok && e.Status == http.StatusTooManyRequests {
+	if e.Status == http.StatusTooManyRequests || e.Status == http.StatusServiceUnavailable {
+		wait, ok := e.Details["retry_after_seconds"].(int)
+		if !ok {
+			wait = store.RetryAfter
+		}
 		w.Header().Set("Retry-After", strconv.Itoa(wait))
 	}
 	body := errorBody{Code: e.Code, Message: e.Message, Details: e.Details, RequestID: info.id}

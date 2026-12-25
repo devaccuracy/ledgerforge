@@ -151,7 +151,8 @@ func TestResponsesMatchDocument(t *testing.T) {
 		}
 		schema := at(response, "content", "application/json", "schema")
 		if schema == nil {
-			if w.Body.Len() > 0 {
+			text := at(response, "content", "text/plain") != nil && strings.HasPrefix(w.Header().Get("Content-Type"), "text/plain")
+			if w.Body.Len() > 0 && !text {
 				t.Errorf("%s: a body is not documented: %s", where, w.Body)
 			}
 			return
@@ -170,8 +171,8 @@ func TestResponsesMatchDocument(t *testing.T) {
 			target += "?from=2026-01-01T00:00:00Z&to=2026-02-01T00:00:00Z"
 		}
 		body := exampleBody(t, doc, op, route)
-		token, public := "all", !strings.HasPrefix(path, "/v2/")
-		if strings.HasPrefix(path, "/v2/operator/") {
+		token, public := "all", !strings.HasPrefix(path, "/v2/") && path != "/metrics"
+		if strings.HasPrefix(path, "/v2/operator/") || path == "/metrics" {
 			token = operatorToken
 		}
 		for _, full := range []bool{true, false} {
