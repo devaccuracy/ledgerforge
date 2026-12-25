@@ -728,3 +728,62 @@ func TestApprovalsWithTheRealLedger(t *testing.T) {
 	balance("660/0")
 	f.wantUsed(agent, "day", now, "340/3")
 }
+
+func TestOnlyAnOperatorRevokesOrLimitsPeople(t *testing.T) {
+	f := setup(t)
+	person := func(id string, scopes ...string) domain.Actor {
+		a, err := f.s.ActAsHuman(f.ctx, f.op, id, id, scopes)
+		f.must(err)
+		return a
+	}
+	owner := person("owner", domain.ScopeAgentsManage)
+	plain := person("plain")
+	service := f.actor(domain.PrincipalService, nil, domain.ScopeAgentsManage)
+	_, err := f.s.PutPolicy(f.ctx, f.op, plain.Principal.ID, usd(nil))
+	f.must(err)
+	for name, c := range map[string]struct{ caller, target domain.Actor }{
+		"another manager":     {person("admin", domain.ScopeAgentsManage), owner},
+		"a service":           {service, owner},
+		"a service, policied": {service, plain},
+		"the owner":           {owner, owner},
+		"a plain person":      {plain, plain},
+	} {
+		id := c.target.Principal.ID
+		_, revoke := f.s.RevokePrincipal(f.ctx, c.caller, id)
+		_, put := f.s.PutPolicy(f.ctx, c.caller, id, domain.PolicyDocument{DenyAll: true})
+		for action, err := range map[string]error{"revoke": revoke, "put": put, "delete": f.s.DeletePolicy(f.ctx, c.caller, id)} {
+			if !domain.IsCode(err, domain.CodeForbidden) || !strings.Contains(err.Error(), "whoever runs LedgerForge") {
+				t.Errorf("%s by %s: %v", action, name, err)
+			}
+		}
+	}
+
+	// Revoking an ancestor would revoke the person too.
+	team := f.actor(domain.PrincipalService, nil)
+	member, err := f.s.CreatePrincipal(f.ctx, f.op, domain.CreatePrincipal{
+		Kind: domain.PrincipalHuman, Name: "Member", ExternalID: "member", ParentID: team.Principal.ID})
+	f.must(err)
+	_, err = f.s.RevokePrincipal(f.ctx, service, team.Principal.ID)
+	f.code(err, domain.CodeForbidden)
+	got, err := f.s.GetPrincipal(f.ctx, f.op, member.ID)
+	f.must(err)
+	if got.Status != domain.PrincipalActive {
+		t.Errorf("the member is %s", got.Status)
+	}
+
+	// Freezing stays allowed, and people without an external_id are managed as before.
+	_, err = f.s.FreezePrincipal(f.ctx, service, owner.Principal.ID, "")
+	f.must(err)
+	_, err = f.s.UnfreezePrincipal(f.ctx, f.op, owner.Principal.ID)
+	f.must(err)
+	_, err = f.s.RevokePrincipal(f.ctx, service, f.actor(domain.PrincipalHuman, nil).Principal.ID)
+	f.must(err)
+
+	_, err = f.s.PutPolicy(f.ctx, f.op, owner.Principal.ID, usd(nil))
+	f.must(err)
+	f.must(f.s.DeletePolicy(f.ctx, f.op, owner.Principal.ID))
+	for _, id := range []string{owner.Principal.ID, team.Principal.ID} {
+		_, err = f.s.RevokePrincipal(f.ctx, f.op, id)
+		f.must(err)
+	}
+}

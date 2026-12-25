@@ -55,7 +55,7 @@ func (s *Service) GetPolicy(ctx context.Context, a domain.Actor, principalID str
 // loadPolicyTarget takes the target's exclusive gate, so a policy change waits for transfers
 // admitted under the old policy, and checks that the caller may change it.
 func loadPolicyTarget(ctx context.Context, tx pgx.Tx, a domain.Actor, principalID string) ([]node, error) {
-	if err := gateManaged(ctx, tx, a, principalID); err != nil {
+	if err := gateLasting(ctx, tx, a, principalID); err != nil {
 		return nil, err
 	}
 	a, caller, path, err := loadManaged(ctx, tx, a, principalID)

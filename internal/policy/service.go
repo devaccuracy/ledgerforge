@@ -307,6 +307,31 @@ func gateManaged(ctx context.Context, tx pgx.Tx, a domain.Actor, id string) erro
 	return passGates(ctx, tx, a.WorkspaceID, id, id, callerID(a))
 }
 
+// gateLasting is gateManaged for a revocation or a policy change. Only an operator can do that to
+// a person that it signs in, or one manager could lock the others out for good.
+func gateLasting(ctx context.Context, tx pgx.Tx, a domain.Actor, id string) error {
+	if id == callerID(a) && isPerson(a.Principal) {
+		return errPeople()
+	}
+	_, _, path, err := loadManaged(ctx, tx, a, id)
+	if err != nil {
+		return err
+	}
+	if !a.Operator && isPerson(path[len(path)-1].Principal) {
+		return errPeople()
+	}
+	return passGates(ctx, tx, a.WorkspaceID, id, id, callerID(a))
+}
+
+// isPerson reports whether an operator manages this principal through ActAsHuman.
+func isPerson(p domain.Principal) bool {
+	return p.Kind == domain.PrincipalHuman && p.ExternalID != ""
+}
+
+func errPeople() error {
+	return domain.Forbidden("people are managed by whoever runs LedgerForge, so only an operator can revoke them or change their policy; you can freeze them instead")
+}
+
 func callerID(a domain.Actor) string {
 	if a.Operator {
 		return ""

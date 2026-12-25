@@ -96,6 +96,9 @@ schema in `internal/store/migrations` defines storage. If they disagree, fix the
   People get it through `Act-As`.
 - Only an operator can create keys for a principal with an `external_id`, because its scopes can
   grow later. For automation, create a service without one and use its key.
+- Only an operator can revoke a person (a `human` with an `external_id`), directly or by revoking an
+  ancestor, or change that person's policy. Everyone else, including the person, gets `forbidden`:
+  people are managed by whoever runs LedgerForge. Freezing them stays allowed, because it can be lifted.
 - A caller with a policy on its own path cannot create roots, and cannot create keys, change
   policies or create children outside its own subtree, even with `agents:manage`; otherwise it
   could escape its own limits. It may still freeze others, which only reduces authority.

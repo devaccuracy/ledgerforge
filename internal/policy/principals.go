@@ -354,7 +354,7 @@ func (s *Service) RevokePrincipal(ctx context.Context, a domain.Actor, id string
 	err := s.write(ctx, a, func(tx pgx.Tx) error {
 		// Holding this gate means nothing below id is in progress, so the gates of
 		// its descendants are not needed.
-		if err := gateManaged(ctx, tx, a, id); err != nil {
+		if err := gateLasting(ctx, tx, a, id); err != nil {
 			return err
 		}
 		_, _, path, err := loadManaged(ctx, tx, a, id)
@@ -379,6 +379,9 @@ func (s *Service) RevokePrincipal(ctx context.Context, a domain.Actor, id string
 			return err
 		}
 		for _, p := range revoked {
+			if !a.Operator && isPerson(p) {
+				return errPeople()
+			}
 			if p.ID == id {
 				out = p
 			}
