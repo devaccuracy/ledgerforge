@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math/rand/v2"
+	"net"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -24,10 +26,22 @@ var migrations embed.FS
 
 const migrationLock = 0x6c665f76325f6d67 // "lf_v2_mg"
 
-type DB struct {
-	Pool *pgxpool.Pool
-	role atomic.Pointer[string] // see role.go
+// settings apply to every connection. A server that stalls or vanishes in the middle of a
+// transaction must not keep its locks: PostgreSQL ends its session, and does so before others
+// give up waiting for the lock.
+var settings = map[string]string{
+	"application_name":                    "ledgerforge",
+	"timezone":                            "UTC",
+	"idle_in_transaction_session_timeout": "10s",
+	"lock_timeout":                        "20s",
+	// A host that vanished is noticed within 30 seconds, also in the middle of a result.
+	"tcp_keepalives_idle":     "10",
+	"tcp_keepalives_interval": "5",
+	"tcp_keepalives_count":    "4",
+	"tcp_user_timeout":        "30s",
 }
+
+type DB struct{ Pool *pgxpool.Pool }
 
 func Open(ctx context.Context, url string, maxConns int32) (*DB, error) {
 	cfg, err := pgxpool.ParseConfig(url)
@@ -35,10 +49,12 @@ func Open(ctx context.Context, url string, maxConns int32) (*DB, error) {
 		return nil, fmt.Errorf("invalid database URL")
 	}
 	if maxConns > 0 {
-		cfg.MaxConns = max(2, maxConns) // the scheduler holds its lock on one while it works on another
+		cfg.MaxConns = maxConns
 	}
-	cfg.ConnConfig.RuntimeParams["timezone"] = "UTC"
-	cfg.ConnConfig.RuntimeParams["application_name"] = "ledgerforge"
+	cfg.MaxConns = max(2, cfg.MaxConns) // the scheduler holds its lock on one while it works on another
+	maps.Copy(cfg.ConnConfig.RuntimeParams, settings)
+	dialer := net.Dialer{KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 10 * time.Second, Interval: 5 * time.Second, Count: 4}}
+	cfg.ConnConfig.DialFunc = dialer.DialContext
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
@@ -62,6 +78,11 @@ func (db *DB) Migrate(ctx context.Context) (applied []string, err error) {
 		return nil, err
 	}
 	defer conn.Release()
+	// Another server's migration, or a large table, may take longer than any request.
+	if _, err := conn.Exec(ctx, `SELECT set_config('lock_timeout', '0', false), set_config('idle_in_transaction_session_timeout', '0', false)`); err != nil {
+		return nil, err
+	}
+	defer conn.Exec(context.WithoutCancel(ctx), `RESET lock_timeout; RESET idle_in_transaction_session_timeout`, pgx.QueryExecModeSimpleProtocol) //nolint:errcheck
 	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, int64(migrationLock)); err != nil {
 		return nil, err
 	}
@@ -118,7 +139,8 @@ func (db *DB) InWorkspace(ctx context.Context, workspaceID string, fn func(pgx.T
 	return db.inWorkspace(ctx, workspaceID, pgx.TxOptions{}, fn)
 }
 
-// ReadWorkspace is InWorkspace for a consistent, read-only snapshot.
+// ReadWorkspace is InWorkspace for a consistent, read-only snapshot. It may take as long as it
+// needs, such as for audit verification, because it blocks nobody.
 func (db *DB) ReadWorkspace(ctx context.Context, workspaceID string, fn func(pgx.Tx) error) error {
 	return db.inWorkspace(ctx, workspaceID, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, fn)
 }
@@ -132,7 +154,11 @@ func (db *DB) inWorkspace(ctx context.Context, workspaceID string, opts pgx.TxOp
 		return err
 	}
 	return db.retry(ctx, opts, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT set_config('lf.workspace_id', $1, true), set_config('role', $2, true)`, workspaceID, role); err != nil {
+		scope := `SELECT set_config('lf.workspace_id', $1, true), set_config('role', 'lf_tenant', true)`
+		if opts.AccessMode == pgx.ReadOnly {
+			scope += `, set_config('idle_in_transaction_session_timeout', '0', true), set_config('tcp_user_timeout', '0', true)`
+		}
+		if _, err := tx.Exec(ctx, scope, workspaceID); err != nil {
 			return err
 		}
 		return fn(tx)

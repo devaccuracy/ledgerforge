@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -103,5 +104,107 @@ func TestNewIDsSortInCreationOrder(t *testing.T) {
 			t.Fatalf("id %q does not sort after %q", id, prev)
 		}
 		prev = id
+	}
+}
+
+func TestPoolHoldsAtLeastTwo(t *testing.T) {
+	db := storetest.New(t)
+	url := db.Pool.Config().ConnString()
+	sep := "?"
+	if strings.Contains(url, "?") {
+		sep = "&"
+	}
+	small, err := store.Open(context.Background(), url+sep+"pool_max_conns=1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer small.Close()
+	if n := small.Pool.Config().MaxConns; n != 2 {
+		t.Errorf("the pool holds %d connections, want 2", n)
+	}
+}
+
+func TestConnectionTimeouts(t *testing.T) {
+	db, ctx := storetest.New(t), context.Background()
+	show := func(tx pgx.Tx) string {
+		var idle, lock, user string
+		if err := tx.QueryRow(ctx, `SELECT current_setting('idle_in_transaction_session_timeout'), current_setting('lock_timeout'), current_setting('tcp_user_timeout')`).
+			Scan(&idle, &lock, &user); err != nil {
+			t.Fatal(err)
+		}
+		return idle + " " + lock + " " + user
+	}
+	ws := storetest.Workspace(t, db)
+	for name, c := range map[string]struct {
+		run  func(func(pgx.Tx) error) error
+		want string
+	}{
+		"system":    {func(fn func(pgx.Tx) error) error { return db.InSystem(ctx, fn) }, "10s 20s 30000"},
+		"workspace": {func(fn func(pgx.Tx) error) error { return db.InWorkspace(ctx, ws, fn) }, "10s 20s 30000"},
+		// Audit verification reads a whole workspace in one transaction and blocks nobody.
+		"read": {func(fn func(pgx.Tx) error) error { return db.ReadWorkspace(ctx, ws, fn) }, "0 20s 0"},
+	} {
+		if err := c.run(func(tx pgx.Tx) error {
+			if got := show(tx); got != c.want {
+				t.Errorf("%s: %s, want %s", name, got, c.want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestLockTimeoutIsUnavailable(t *testing.T) {
+	db, ctx := storetest.New(t), context.Background()
+	ws := storetest.Workspace(t, db)
+	holder, err := db.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback(ctx) //nolint:errcheck
+	lock := `SELECT 1 FROM lf.workspaces WHERE id = $1 FOR UPDATE`
+	if _, err := holder.Exec(ctx, lock, ws); err != nil {
+		t.Fatal(err)
+	}
+	err = store.ClientError(db.InWorkspace(ctx, ws, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout = '50ms'`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `SELECT 1 FROM lf.workspaces WHERE id = $1 FOR SHARE`, ws)
+		return err
+	}))
+	if e := domain.AsError(err); e.Code != domain.CodeUnavailable || e.Status != 503 {
+		t.Errorf("got %d %v", e.Status, err)
+	}
+}
+
+func TestMigrateWaitsForAnotherServer(t *testing.T) {
+	db, ctx := storetest.New(t), context.Background()
+	holder, err := db.Pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Release()
+	const key = int64(0x6c665f76325f6d67)
+	if _, err := holder.Exec(ctx, `SELECT pg_advisory_lock($1)`, key); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := db.Migrate(ctx); done <- err }()
+	select {
+	case err := <-done:
+		t.Fatalf("migration did not wait: %v", err)
+	case <-time.After(21 * time.Second): // longer than lock_timeout
+	}
+	if _, err := holder.Exec(ctx, `SELECT pg_advisory_unlock($1)`, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var lock string
+	if err := db.Pool.QueryRow(ctx, `SELECT string_agg(DISTINCT current_setting('lock_timeout'), ',')`).Scan(&lock); err != nil || lock != "20s" {
+		t.Errorf("lock_timeout after migrating is %q (%v)", lock, err)
 	}
 }
