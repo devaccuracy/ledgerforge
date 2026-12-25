@@ -66,6 +66,7 @@ type importer struct {
 	byID     map[string]*row
 	scale    map[string]int
 	account  map[string]string // v1 balance ID -> v2 account ID
+	bounded  map[string]bool   // v1 balance ID -> its account already has a floor
 }
 
 // Run imports src into the actor's workspace. The actor needs a principal, which becomes the
@@ -82,7 +83,7 @@ func Run(ctx context.Context, src *pgx.Conn, dst domain.LedgerService, actor dom
 	im := &importer{
 		src: tx, dst: dst, actor: actor, log: log,
 		report: Report{Skipped: map[string]int{}, Unbounded: []string{}},
-		byID:   map[string]*row{}, scale: map[string]int{}, account: map[string]string{},
+		byID:   map[string]*row{}, scale: map[string]int{}, account: map[string]string{}, bounded: map[string]bool{},
 	}
 	for _, step := range []struct {
 		name string
@@ -376,6 +377,7 @@ func (im *importer) verify(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		im.bounded[b.id] = acc.Floor != nil
 		got := acc.Balances
 		for _, c := range []struct{ name, v1, v2 string }{
 			{"credits", b.credit, got.PostedCredits.String()}, {"debits", b.debit, got.PostedDebits.String()},
@@ -421,6 +423,9 @@ func (im *importer) floors(ctx context.Context) error {
 		if dipped[b.id] || strings.HasPrefix(b.indicator, "@") || new(big.Int).Sub(at(b.id), held).Sign() < 0 {
 			im.report.Unbounded = append(im.report.Unbounded, im.account[b.id])
 			continue
+		}
+		if im.bounded[b.id] {
+			continue // set by an earlier run, and perhaps changed by a person since
 		}
 		if _, err := im.dst.UpdateAccount(ctx, im.actor, im.account[b.id], domain.UpdateAccount{Floor: &zero}); err != nil {
 			return fmt.Errorf("balance %s: %w", b.id, err)
