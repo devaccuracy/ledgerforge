@@ -95,6 +95,10 @@ func TestOperationsAreComplete(t *testing.T) {
 		if !slices.Equal(declared, used) {
 			t.Errorf("%s: path parameters %v, declared %v", route, used, declared)
 		}
+		schema := resolve(doc, at(op, "requestBody", "content", "application/json", "schema"))
+		if schema["required"] != nil && at(op, "requestBody", "required") != true {
+			t.Errorf("%s: the body has required fields, so it must be required", route)
+		}
 		want := []string{"400", "401", "403", "429", "500"}
 		if strings.Contains(route, "/healthz") || strings.Contains(route, "/readyz") {
 			want = nil
@@ -195,6 +199,17 @@ func TestEnums(t *testing.T) {
 	if got := at(schemas, "ErrorCode", "enum"); !reflect.DeepEqual(got, codes) {
 		t.Errorf("error codes\n%v\n%v", got, codes)
 	}
+	src, err = os.ReadFile("../internal/domain/types.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decisions []any
+	for _, m := range regexp.MustCompile(`Decision = "([a-z_]+)"`).FindAllStringSubmatch(string(src), -1) {
+		decisions = append(decisions, m[1])
+	}
+	if got := at(schemas, "PolicyOutcome", "properties", "decision", "enum"); !reflect.DeepEqual(got, decisions) {
+		t.Errorf("decisions\n%v\n%v", got, decisions)
+	}
 	scopes := []any{domain.ScopeAll}
 	for _, s := range domain.AllScopes {
 		scopes = append(scopes, s)
@@ -204,37 +219,49 @@ func TestEnums(t *testing.T) {
 	}
 }
 
-// Every example must satisfy its schema, and request examples must be accepted by the server.
-func TestExamples(t *testing.T) {
-	doc := load(t)
+// validator returns a function that checks a value against a schema of the document, and the
+// number of checks so far.
+func validator(t *testing.T, doc object) (validate func(where string, schema, value any), checked *int) {
+	t.Helper()
 	data, err := json.Marshal(at(doc, "components", "schemas"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defs := strings.ReplaceAll(string(data), "#/components/schemas/", "#/$defs/")
-	checked := 0
-	validate := func(where string, schema, example any) {
+	checked = new(int)
+	cache := map[string]*jsonschema.Resolved{}
+	return func(where string, schema, example any) {
+		t.Helper()
 		s, err := json.Marshal(schema)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var root jsonschema.Schema
-		text := `{"allOf":[` + strings.ReplaceAll(string(s), "#/components/schemas/", "#/$defs/") + `],"$defs":` + defs + `}`
-		if err := json.Unmarshal([]byte(text), &root); err != nil {
-			t.Fatalf("%s: %v", where, err)
-		}
-		resolved, err := root.Resolve(nil)
-		if err != nil {
-			t.Fatalf("%s: %v", where, err)
+		resolved := cache[string(s)]
+		if resolved == nil {
+			var root jsonschema.Schema
+			text := `{"allOf":[` + strings.ReplaceAll(string(s), "#/components/schemas/", "#/$defs/") + `],"$defs":` + defs + `}`
+			if err := json.Unmarshal([]byte(text), &root); err != nil {
+				t.Fatalf("%s: %v", where, err)
+			}
+			if resolved, err = root.Resolve(nil); err != nil {
+				t.Fatalf("%s: %v", where, err)
+			}
+			cache[string(s)] = resolved
 		}
 		e, _ := json.Marshal(example)
 		var value any
 		_ = json.Unmarshal(e, &value)
 		if err := resolved.Validate(value); err != nil {
-			t.Errorf("%s: %v", where, err)
+			t.Errorf("%s: %v\n%s", where, err, e)
 		}
-		checked++
-	}
+		*checked++
+	}, checked
+}
+
+// Every example must satisfy its schema, and request examples must be accepted by the server.
+func TestExamples(t *testing.T) {
+	doc := load(t)
+	validate, checked := validator(t, doc)
 	var walk func(where string, v any)
 	walk = func(where string, v any) {
 		switch v := v.(type) {
@@ -259,8 +286,8 @@ func TestExamples(t *testing.T) {
 		}
 	}
 	walk("", doc)
-	if checked < 30 {
-		t.Errorf("only %d examples", checked)
+	if *checked < 30 {
+		t.Errorf("only %d examples", *checked)
 	}
 
 	for name, dst := range map[string]any{"CreateLedger": &domain.CreateLedger{}, "CreateAccount": &domain.CreateAccount{}, "UpdateAccount": &domain.UpdateAccount{},

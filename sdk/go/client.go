@@ -3,6 +3,9 @@
 //
 // Reads, previews, creating and reversing transfers, and captures with a reference are retried
 // after network errors, 429 and 5xx, because they cannot take effect twice. Nothing else is.
+//
+// An error can hide a payment that went through. If [OutcomeUnknown] reports true, repeat the
+// call with the same reference, or look the reference up, before paying again.
 package ledgerforge
 
 import (

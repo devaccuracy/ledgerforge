@@ -1228,7 +1228,7 @@ paths:
           schema:
             type: string
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema:
@@ -1759,6 +1759,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '413':
           $ref: '#/components/responses/TooLarge'
         '422':
@@ -2197,6 +2199,8 @@ paths:
         required: false
         content:
           application/json:
+            example:
+              anchor: []
             schema:
               type: object
               properties:
@@ -3650,15 +3654,28 @@ components:
         - allowed
         - approval_required
         - denied
+    PolicyCode:
+      description: Why policy decided so. `approval_required` comes only with the decision of that name.
+      anyOf:
+        - $ref: '#/components/schemas/ErrorCode'
+        - type: string
+          enum:
+            - approval_required
     PolicyOutcome:
       type: object
       required:
         - decision
       properties:
         decision:
-          $ref: '#/components/schemas/Decision'
+          type: string
+          description: '`not_evaluated` means that the preview failed before policy was consulted: see `error`.'
+          enum:
+            - allowed
+            - approval_required
+            - denied
+            - not_evaluated
         code:
-          $ref: '#/components/schemas/ErrorCode'
+          $ref: '#/components/schemas/PolicyCode'
         message:
           type: string
         details:
@@ -3686,7 +3703,7 @@ components:
         decision:
           $ref: '#/components/schemas/Decision'
         code:
-          $ref: '#/components/schemas/ErrorCode'
+          $ref: '#/components/schemas/PolicyCode'
         details:
           type: object
           additionalProperties: true
