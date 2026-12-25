@@ -47,6 +47,10 @@ for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 
     while read -r text; do install -m 644 "$text" "$dir/licenses/$path/"; done <<<"$texts"
   done <<<"$modules"
 
+  # The same rights whatever the umask of the person who builds.
+  find "$dir" -type d -exec chmod 755 {} +
+  find "$dir" -type f -exec chmod 644 {} +
+  chmod 755 "$dir/$binary"
   find "$dir" -exec touch -d "$time" {} +
   if [[ $GOOS == windows ]]; then
     (cd "$work" && find "$name" -type f | LC_ALL=C sort | TZ=UTC zip -q -X "$out/$name.zip" -@)
