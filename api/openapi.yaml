@@ -2454,7 +2454,7 @@ paths:
       tags:
         - Webhooks
       summary: Enable or disable an endpoint
-      description: 'Scope: `webhooks:manage`.'
+      description: 'Scope: `webhooks:manage`. Enabling an endpoint also needs `audit:read`.'
       parameters:
         - name: id
           in: path

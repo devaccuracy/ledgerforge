@@ -59,6 +59,17 @@ func TestEndpointsNeedAuditReadAndEndWithTheirCreator(t *testing.T) {
 		must(err)
 		ended[e.ID] = a.ID() == parent.ID() || a.ID() == child.ID()
 	}
+	for id := range ended { // stopping the flow needs no audit:read, starting it again does
+		if _, err := f.svc.SetEndpointEnabled(ctx, blind, id, false); err != nil {
+			t.Errorf("disabling without audit:read: %v", err)
+		}
+		if _, err := f.svc.SetEndpointEnabled(ctx, blind, id, true); !domain.IsCode(err, domain.CodeForbidden) {
+			t.Errorf("enabling without audit:read: %v", err)
+		}
+		_, err := f.svc.SetEndpointEnabled(ctx, f.actor, id, true)
+		must(err)
+		break
+	}
 	_, err := engine.RevokePrincipal(ctx, op, parent.ID())
 	must(err)
 	list, err := f.svc.ListEndpoints(ctx, f.actor)

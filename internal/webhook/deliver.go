@@ -145,6 +145,38 @@ func (s *Service) DeliverDue(ctx context.Context, limit int) (int, error) {
 	}
 }
 
+// claimQuery reads only the first $5 due deliveries of each endpoint, through deliveries_due. The
+// inner query must stay this plain: with a join or one more condition, PostgreSQL expects fewer
+// rows and prefers to read and sort the whole backlog. The range, which means endpoint_id = w.id,
+// and the order by both columns have the same purpose. The arrays make it look the chosen ones up
+// by ID even before the table has statistics. The UPDATE compares the workspaces of
+// the delivery, its endpoint and its event, so nothing is delivered across workspaces.
+const claimQuery = `
+	WITH due AS MATERIALIZED (
+		SELECT d.* FROM lf.webhook_endpoints w CROSS JOIN LATERAL (
+			SELECT d.id, d.workspace_id, d.endpoint_id, d.next_attempt_at FROM lf.webhook_deliveries d
+			WHERE d.endpoint_id >= w.id AND d.endpoint_id <= w.id AND d.status = 'pending' AND d.next_attempt_at <= now() AND d.attempts < $4
+			ORDER BY d.endpoint_id, d.next_attempt_at LIMIT $5) d
+		WHERE w.enabled AND w.id <> ALL ($2) AND w.workspace_id <> ALL ($6)),
+	by_endpoint AS (
+		SELECT *, row_number() OVER (PARTITION BY endpoint_id ORDER BY next_attempt_at, id) AS endpoint_turn FROM due),
+	fair AS MATERIALIZED (
+		SELECT b.id, b.next_attempt_at, coalesce(f.count, 0)
+			+ row_number() OVER (PARTITION BY b.workspace_id ORDER BY b.endpoint_turn, b.next_attempt_at, b.id) AS turn
+		FROM by_endpoint b LEFT JOIN unnest($7::text[], $8::int[]) AS f(workspace_id, count) ON f.workspace_id = b.workspace_id
+		WHERE b.endpoint_turn <= $5),
+	mine AS MATERIALIZED (
+		SELECT d.id FROM lf.webhook_deliveries d
+		WHERE d.id = ANY (ARRAY(SELECT id FROM fair WHERE turn <= $9 ORDER BY turn, next_attempt_at LIMIT $1))
+		  AND d.status = 'pending' AND d.next_attempt_at <= now()
+		FOR UPDATE SKIP LOCKED)
+	UPDATE lf.webhook_deliveries d
+	SET attempts = d.attempts + 1, next_attempt_at = now() + $3::bigint * interval '1 microsecond', response_status = NULL, last_error = NULL
+	FROM lf.webhook_endpoints w, lf.events e
+	WHERE d.id = ANY (ARRAY(SELECT id FROM mine)) AND w.id = d.endpoint_id AND w.workspace_id = d.workspace_id AND e.id = d.event_id AND e.workspace_id = d.workspace_id
+	RETURNING d.id, d.workspace_id, d.endpoint_id, w.url, w.secret, d.attempts, d.next_attempt_at,
+		e.id, e.type, e.subject_id, e.actor_id, e.occurred_at, e.payload::text`
+
 // claim leases up to n due deliveries, skipping busy endpoints: at most perEndpoint for each
 // endpoint, and at most share for each workspace including those in flight. Workspaces with
 // the fewest in flight go first. The lease is next_attempt_at itself: if this process dies,
@@ -163,33 +195,7 @@ func (s *Service) claim(ctx context.Context, n, share int, busy []string, inFlig
 	}
 	var out []claim
 	err := s.db.InSystem(ctx, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `
-			WITH due AS MATERIALIZED (
-				SELECT d.* FROM lf.webhook_endpoints w CROSS JOIN LATERAL (
-					SELECT d.id, d.workspace_id, d.endpoint_id, d.next_attempt_at FROM lf.webhook_deliveries d
-					JOIN lf.events e ON e.id = d.event_id AND e.workspace_id = d.workspace_id
-					WHERE d.endpoint_id = w.id AND d.workspace_id = w.workspace_id
-					  AND d.status = 'pending' AND d.next_attempt_at <= now() AND d.attempts < $4
-					ORDER BY d.next_attempt_at LIMIT $5) d
-				WHERE w.enabled AND w.id <> ALL ($2) AND w.workspace_id <> ALL ($6)),
-			by_endpoint AS (
-				SELECT *, row_number() OVER (PARTITION BY endpoint_id ORDER BY next_attempt_at, id) AS endpoint_turn FROM due),
-			fair AS MATERIALIZED (
-				SELECT b.id, b.next_attempt_at, coalesce(f.count, 0)
-					+ row_number() OVER (PARTITION BY b.workspace_id ORDER BY b.endpoint_turn, b.next_attempt_at, b.id) AS turn
-				FROM by_endpoint b LEFT JOIN unnest($7::text[], $8::int[]) AS f(workspace_id, count) ON f.workspace_id = b.workspace_id
-				WHERE b.endpoint_turn <= $5),
-			mine AS MATERIALIZED (
-				SELECT d.id FROM lf.webhook_deliveries d
-				WHERE d.id IN (SELECT id FROM fair WHERE turn <= $9 ORDER BY turn, next_attempt_at LIMIT $1)
-				  AND d.status = 'pending' AND d.next_attempt_at <= now()
-				FOR UPDATE SKIP LOCKED)
-			UPDATE lf.webhook_deliveries d
-			SET attempts = d.attempts + 1, next_attempt_at = now() + $3::bigint * interval '1 microsecond', response_status = NULL, last_error = NULL
-			FROM mine, lf.webhook_endpoints w, lf.events e
-			WHERE d.id = mine.id AND w.id = d.endpoint_id AND w.workspace_id = d.workspace_id AND e.id = d.event_id AND e.workspace_id = d.workspace_id
-			RETURNING d.id, d.workspace_id, d.endpoint_id, w.url, w.secret, d.attempts, d.next_attempt_at,
-				e.id, e.type, e.subject_id, e.actor_id, e.occurred_at, e.payload::text`,
+		rows, err := tx.Query(ctx, claimQuery,
 			n, busy, lease.Microseconds(), maxAttempts, perEndpoint, full, names, counts, share)
 		if err != nil {
 			return err

@@ -193,14 +193,21 @@ func (s *Service) ListEndpoints(ctx context.Context, a domain.Actor) ([]domain.W
 }
 
 // SetEndpointEnabled pauses or resumes an endpoint. While paused it gets no new deliveries,
-// and the ones already queued wait until it is enabled again.
+// and the ones already queued wait until it is enabled again. Enabling needs audit:read, like
+// CreateEndpoint, because events flow again.
 func (s *Service) SetEndpointEnabled(ctx context.Context, a domain.Actor, id string, enabled bool) (domain.WebhookEndpoint, error) {
 	var e domain.WebhookEndpoint
-	if err := a.Require(domain.ScopeWebhooksManage); err != nil {
-		return e, err
+	scopes := []string{domain.ScopeWebhooksManage}
+	if enabled {
+		scopes = append(scopes, domain.ScopeAuditRead)
+	}
+	for _, scope := range scopes {
+		if err := a.Require(scope); err != nil {
+			return e, err
+		}
 	}
 	err := s.db.InWorkspace(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
-		if err := policy.CheckCaller(ctx, tx, a, domain.ScopeWebhooksManage); err != nil {
+		if err := policy.CheckCaller(ctx, tx, a, scopes...); err != nil {
 			return err
 		}
 		var room error // matters only if this enables a disabled endpoint

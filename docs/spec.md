@@ -277,10 +277,10 @@ step the ancestor nearest the root is reported:
 
 ## Webhooks
 
-- An endpoint receives what `GET /v2/events` returns, so creating one, or changing its URL or event
-  types, needs `audit:read` besides `webhooks:manage`.
+- An endpoint receives what `GET /v2/events` returns, so creating or enabling one needs
+  `audit:read` besides `webhooks:manage`. Disabling one does not.
 - Revoking a principal disables the endpoints that it or its descendants created, with a
-  `webhook.updated` event, in the same transaction. Whoever has `webhooks:manage` can enable them again.
+  `webhook.updated` event, in the same transaction. Whoever has both scopes can enable them again.
 - Deliveries are created by a database trigger with the event, so every enabled endpoint that wants the
   event gets one. A delivery that keeps failing is given up after the last attempt.
 - Body: `{"id","type","subject_id","actor_id","occurred_at","data"}`. Header
