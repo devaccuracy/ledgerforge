@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/devaccuracy/ledgerforge/v2/internal/domain"
+	"github.com/devaccuracy/ledgerforge/v2/internal/policy"
 	"github.com/devaccuracy/ledgerforge/v2/internal/store"
 )
 
@@ -124,8 +125,13 @@ func journal(ctx context.Context, tx pgx.Tx, a domain.Actor, typ string, e domai
 	return err
 }
 
+// CreateEndpoint also needs audit:read, because an endpoint receives what GET /v2/events returns.
+// Revoking its creator disables it; see policy.RevokePrincipal.
 func (s *Service) CreateEndpoint(ctx context.Context, a domain.Actor, in domain.CreateWebhook) (domain.WebhookEndpoint, error) {
 	if err := a.Require(domain.ScopeWebhooksManage); err != nil {
+		return domain.WebhookEndpoint{}, err
+	}
+	if err := a.Require(domain.ScopeAuditRead); err != nil {
 		return domain.WebhookEndpoint{}, err
 	}
 	if _, err := s.validate(in); err != nil {
@@ -144,6 +150,9 @@ func (s *Service) CreateEndpoint(ctx context.Context, a domain.Actor, in domain.
 		EventTypes: types, Enabled: true, CreatedAt: store.Now(),
 	}
 	err := s.db.InWorkspace(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
+		if err := policy.CheckCaller(ctx, tx, a, domain.ScopeWebhooksManage, domain.ScopeAuditRead); err != nil {
+			return err
+		}
 		if err := checkRoom(ctx, tx, a.WorkspaceID); err != nil {
 			return err
 		}
@@ -188,6 +197,9 @@ func (s *Service) SetEndpointEnabled(ctx context.Context, a domain.Actor, id str
 		return e, err
 	}
 	err := s.db.InWorkspace(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
+		if err := policy.CheckCaller(ctx, tx, a, domain.ScopeWebhooksManage); err != nil {
+			return err
+		}
 		var room error // matters only if this enables a disabled endpoint
 		if enabled {
 			room = checkRoom(ctx, tx, a.WorkspaceID)
@@ -275,6 +287,9 @@ func (s *Service) Redeliver(ctx context.Context, a domain.Actor, deliveryID stri
 		return d, err
 	}
 	err := s.db.InWorkspace(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
+		if err := policy.CheckCaller(ctx, tx, a, domain.ScopeWebhooksManage); err != nil {
+			return err
+		}
 		rows, err := tx.Query(ctx, `SELECT `+deliveryColumns+` FROM lf.webhook_deliveries WHERE workspace_id = $1 AND id = $2 FOR UPDATE`, a.WorkspaceID, deliveryID)
 		if err != nil {
 			return err

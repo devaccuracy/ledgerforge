@@ -38,6 +38,16 @@ func (s *Service) write(ctx context.Context, workspaceID string, fn func(pgx.Tx)
 	return store.ClientError(s.db.InWorkspace(ctx, workspaceID, fn))
 }
 
+// change is write for a change of the ledger's structure, made by a. Moving money has checks of its own.
+func (s *Service) change(ctx context.Context, a domain.Actor, fn func(pgx.Tx) error) error {
+	return s.write(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
+		if err := s.admitter.CheckCaller(ctx, tx, a, domain.ScopeLedgerWrite); err != nil {
+			return err
+		}
+		return fn(tx)
+	})
+}
+
 func (s *Service) read(ctx context.Context, workspaceID string, fn func(pgx.Tx) error) error {
 	return store.ClientError(s.db.ReadWorkspace(ctx, workspaceID, fn))
 }

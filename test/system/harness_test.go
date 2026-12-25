@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/devaccuracy/ledgerforge/v2/internal/store/storetest"
 )
 
 const operatorToken = "system-test-operator-token-0123456789abcdef"
@@ -92,9 +94,7 @@ func newServer(t *testing.T) *server {
 			}
 		}
 		logFile.Close()
-		if err := adminExec("DROP DATABASE IF EXISTS " + name + " WITH (FORCE)"); err != nil {
-			t.Logf("drop %s: %v", name, err)
-		}
+		storetest.Drop(t, name, u.String())
 	})
 	s.start()
 	return s

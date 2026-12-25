@@ -141,6 +141,10 @@ func (s *Service) Authority(ctx context.Context, tx pgx.Tx, workspaceID, princip
 	}
 	p := path[len(path)-1].Principal
 	p.Scopes = effectiveScopes(path)
+	if isPerson(p) {
+		// Its scopes were checked with the request that scheduled this, and are not stored.
+		p.Scopes = []string{domain.ScopeTransfersWrite}
+	}
 	return domain.Actor{WorkspaceID: workspaceID, Principal: p}, nil
 }
 

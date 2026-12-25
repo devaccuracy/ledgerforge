@@ -136,7 +136,9 @@ func (s *Service) admit(ctx context.Context, tx pgx.Tx, a domain.Actor, drafts [
 	for i, d := range drafts {
 		var err error
 		if d.scheduled() {
-			err = s.checkStopped(ctx, tx, requests[i])
+			if err = s.checkStopped(ctx, tx, requests[i]); err == nil {
+				err = s.admitter.CheckCaller(ctx, tx, a, domain.ScopeTransfersWrite)
+			}
 		} else {
 			admissions[i], err = s.admitter.Admit(ctx, tx, requests[i])
 		}

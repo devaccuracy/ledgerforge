@@ -50,7 +50,7 @@ func (s *Service) CreateAccount(ctx context.Context, a domain.Actor, in domain.C
 	if err != nil {
 		return domain.Account{}, err
 	}
-	err = s.write(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
+	err = s.change(ctx, a, func(tx pgx.Tx) error {
 		q := &queue{Tx: tx}
 		q.add(`INSERT INTO lf.accounts (id, workspace_id, ledger_id, asset, name, code, kind, floor, metadata, created_at, updated_at)
 			VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, $8, $9, $10, $10)`,
@@ -171,7 +171,7 @@ func (s *Service) UpdateAccount(ctx context.Context, a domain.Actor, id string, 
 	if in.Name == nil && in.Status == nil && in.Floor == nil && in.Unbounded == nil && len(in.Metadata) == 0 {
 		return acc, domain.Invalid("nothing to change")
 	}
-	err = s.write(ctx, a.WorkspaceID, func(tx pgx.Tx) (err error) {
+	err = s.change(ctx, a, func(tx pgx.Tx) (err error) {
 		acc, err = findAccount(ctx, tx, a.WorkspaceID, id, "FOR NO KEY UPDATE")
 		if err != nil {
 			return err

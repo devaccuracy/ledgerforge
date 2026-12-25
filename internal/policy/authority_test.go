@@ -569,7 +569,7 @@ func TestPreviewAgreesWithAdmitInFull(t *testing.T) {
 
 func TestDeadlinesAreEnforcedWhenDeciding(t *testing.T) {
 	f := setup(t)
-	a := f.agent(nil)
+	a, boss := f.agent(nil), f.actor(domain.PrincipalHuman, nil, domain.ScopeApprovalsDecide)
 	f.policy(a, usd(func(r *domain.Rule) { r.ApprovalAbove = amt(1) }))
 	for name, expire := range map[string]string{
 		"approval": `UPDATE lf.approvals SET expires_at = now() - interval '1 millisecond' WHERE transfer_id = $1`,
@@ -580,7 +580,7 @@ func TestDeadlinesAreEnforcedWhenDeciding(t *testing.T) {
 		_, err = f.db.Pool.Exec(f.ctx, expire, tr.ID)
 		f.must(err)
 		for _, approve := range []bool{true, false} {
-			_, err = f.s.DecideApproval(f.ctx, f.op, tr.ApprovalID, domain.DecideApproval{Approve: approve})
+			_, err = f.s.DecideApproval(f.ctx, boss, tr.ApprovalID, domain.DecideApproval{Approve: approve})
 			if !domain.IsCode(err, domain.CodeInvalidState) || domain.AsError(err).Details["expired"] != true {
 				t.Errorf("%s expired, approve=%v: %v", name, approve, err)
 			}
@@ -605,7 +605,7 @@ func (b brokenSettler) SettleApproved(ctx context.Context, tx pgx.Tx, t domain.T
 
 func TestFailedSettlementUndoesTheDecision(t *testing.T) {
 	f := setup(t)
-	a := f.agent(nil)
+	a, boss := f.agent(nil), f.actor(domain.PrincipalHuman, nil, domain.ScopeApprovalsDecide)
 	f.policy(a, usd(func(r *domain.Rule) { r.ApprovalAbove = amt(1) }))
 	tr, err := f.spend(a, 5)
 	f.must(err)
@@ -617,7 +617,7 @@ func TestFailedSettlementUndoesTheDecision(t *testing.T) {
 	approved := func() int64 { return f.count(`SELECT count(*) FROM lf.events WHERE type = 'approval.approved'`) }
 	boom := errors.New("boom")
 	broken(1, boom)
-	_, err = f.s.DecideApproval(f.ctx, f.op, tr.ApprovalID, domain.DecideApproval{Approve: true})
+	_, err = f.s.DecideApproval(f.ctx, boss, tr.ApprovalID, domain.DecideApproval{Approve: true})
 	if !errors.Is(err, boom) {
 		t.Fatalf("got %v", err)
 	}
@@ -627,7 +627,7 @@ func TestFailedSettlementUndoesTheDecision(t *testing.T) {
 		t.Errorf("half a decision stayed: %+v", v)
 	}
 	broken(2, &pgconn.PgError{Code: "40001"}) // a serialization failure is retried as a whole
-	_, err = f.s.DecideApproval(f.ctx, f.op, tr.ApprovalID, domain.DecideApproval{Approve: true})
+	_, err = f.s.DecideApproval(f.ctx, boss, tr.ApprovalID, domain.DecideApproval{Approve: true})
 	f.must(err)
 	if approved() != 1 {
 		t.Errorf("%d approvals recorded, want 1", approved())
@@ -786,4 +786,58 @@ func TestOnlyAnOperatorRevokesOrLimitsPeople(t *testing.T) {
 		_, err = f.s.RevokePrincipal(f.ctx, f.op, id)
 		f.must(err)
 	}
+}
+
+func TestTheBareOperatorDecidesNothing(t *testing.T) {
+	f := setup(t)
+	a := f.agent(nil)
+	f.policy(a, usd(func(r *domain.Rule) { r.ApprovalAbove = amt(1) }))
+	tr, err := f.spend(a, 5)
+	f.must(err)
+	for _, approve := range []bool{true, false} {
+		_, err = f.s.DecideApproval(f.ctx, f.op, tr.ApprovalID, domain.DecideApproval{Approve: approve})
+		if e := f.code(err, domain.CodeForbidden); !strings.Contains(e.Message, "LedgerForge-Act-As") {
+			t.Errorf("message %q does not say what is missing", e.Message)
+		}
+	}
+	ada, err := f.s.ActAsHuman(f.ctx, f.op, "u1", "Ada", []string{domain.ScopeApprovalsDecide})
+	f.must(err)
+	v, err := f.s.DecideApproval(f.ctx, ada, tr.ApprovalID, domain.DecideApproval{Approve: true})
+	f.must(err)
+	if v.DecidedBy != ada.Principal.ID {
+		t.Errorf("decided by %s", v.DecidedBy)
+	}
+}
+
+// Requests of one person run at the same time with different scopes, so none may change another's.
+func TestActAsScopesBelongToOneRequest(t *testing.T) {
+	f := setup(t)
+	as := func(scopes ...string) domain.Actor {
+		a, err := f.s.ActAsHuman(f.ctx, f.op, "u1", "Ada", scopes)
+		f.must(err)
+		return a
+	}
+	manage := as(domain.ScopeAgentsManage, domain.ScopeTransfersWrite)
+	read := as(domain.ScopeAgentsRead)
+	child, err := f.s.CreatePrincipal(f.ctx, manage, domain.CreatePrincipal{Kind: domain.PrincipalService, Name: "c", ParentID: manage.Principal.ID, Scopes: []string{domain.ScopeTransfersWrite}})
+	f.must(err)
+	_, err = f.s.CreatePrincipal(f.ctx, manage, domain.CreatePrincipal{Name: "d", ParentID: manage.Principal.ID, Scopes: []string{domain.ScopeLedgerWrite}})
+	f.code(err, domain.CodeForbidden) // still no more than the person holds in this request
+	_, err = f.s.CreatePrincipal(f.ctx, read, domain.CreatePrincipal{Name: "e"})
+	f.code(err, domain.CodeForbidden)
+	k, err := f.s.CreateKey(f.ctx, f.op, child.ID, domain.CreateKey{Name: "k"})
+	f.must(err)
+	c, err := f.s.Authenticate(f.ctx, k.Secret)
+	f.must(err)
+	if !c.Can(domain.ScopeTransfersWrite) {
+		t.Error("a service lost its scopes with a later request of its parent")
+	}
+	if n := f.count(`SELECT count(*) FROM lf.events WHERE type = $1`, eventAgentUpdated); n != 0 {
+		t.Errorf("%d updates for requests that changed nothing", n)
+	}
+	// Another manager cannot take over what a person stopped.
+	_, err = f.s.HaltWorkspace(f.ctx, manage, "")
+	f.must(err)
+	_, err = f.s.HaltWorkspace(f.ctx, f.actor(domain.PrincipalService, nil, domain.ScopeAgentsManage), "")
+	f.code(err, domain.CodeInvalidState)
 }

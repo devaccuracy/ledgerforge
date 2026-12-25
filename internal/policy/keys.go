@@ -120,7 +120,8 @@ func (s *Service) Authenticate(ctx context.Context, credential string) (domain.A
 	return actor, nil
 }
 
-// ActAsHuman runs on every Cloud request. When nothing changed it is one indexed read.
+// ActAsHuman runs on every Cloud request. When nothing changed it is one indexed read. The scopes
+// belong to this request alone: another one of the same person may run with different ones.
 func (s *Service) ActAsHuman(ctx context.Context, operator domain.Actor, externalID, name string, scopes []string) (domain.Actor, error) {
 	var actor domain.Actor
 	if err := requireOperator(operator); err != nil {
@@ -148,7 +149,7 @@ func (s *Service) ActAsHuman(ctx context.Context, operator domain.Actor, externa
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return actor, store.ClientError(err)
 	}
-	if err != nil || p.Name != name || !slices.Equal(p.Scopes, scopes) {
+	if err != nil || p.Name != name {
 		err = s.write(ctx, operator, func(tx pgx.Tx) error {
 			p = domain.Principal{}
 			err := tx.QueryRow(ctx, find+` FOR NO KEY UPDATE`, operator.WorkspaceID, externalID).Scan(principalFields(&p)...)
@@ -158,12 +159,12 @@ func (s *Service) ActAsHuman(ctx context.Context, operator domain.Actor, externa
 				event = store.EventAgentCreated
 				p = domain.Principal{
 					ID: store.NewID(store.PrefixPrincipal), Kind: domain.PrincipalHuman, ExternalID: externalID,
-					Status: domain.PrincipalActive, Metadata: domain.Metadata{}, CreatedAt: store.Now(),
+					Scopes: []string{}, Status: domain.PrincipalActive, Metadata: domain.Metadata{}, CreatedAt: store.Now(),
 				}
 				p.RootID = p.ID
 				tag, err := tx.Exec(ctx, `INSERT INTO lf.principals (id, workspace_id, kind, name, external_id, root_id, scopes, created_at)
 					SELECT $1, w.id, 'human', $3, $4, $1, $5, $6 FROM lf.workspaces w WHERE w.id = $2`,
-					p.ID, operator.WorkspaceID, name, externalID, scopes, p.CreatedAt)
+					p.ID, operator.WorkspaceID, name, externalID, p.Scopes, p.CreatedAt)
 				if err != nil {
 					return err
 				}
@@ -172,15 +173,15 @@ func (s *Service) ActAsHuman(ctx context.Context, operator domain.Actor, externa
 				}
 			case err != nil:
 				return err
-			case p.ParentID != "" || p.Status == domain.PrincipalRevoked || p.Name == name && slices.Equal(p.Scopes, scopes):
+			case p.ParentID != "" || p.Status == domain.PrincipalRevoked || p.Name == name:
 				return nil // refused below, or another request made the same change
 			default:
-				if _, err := tx.Exec(ctx, `UPDATE lf.principals SET name = $3, scopes = $4 WHERE workspace_id = $1 AND id = $2`,
-					operator.WorkspaceID, p.ID, name, scopes); err != nil {
+				if _, err := tx.Exec(ctx, `UPDATE lf.principals SET name = $3 WHERE workspace_id = $1 AND id = $2`,
+					operator.WorkspaceID, p.ID, name); err != nil {
 					return err
 				}
 			}
-			p.Name, p.Scopes = name, scopes
+			p.Name = name
 			_, err = store.Append(ctx, tx, operator.WorkspaceID, event, p.ID, actorID(operator), p)
 			return err
 		})
@@ -197,6 +198,7 @@ func (s *Service) ActAsHuman(ctx context.Context, operator domain.Actor, externa
 	if p.Status == domain.PrincipalRevoked {
 		return actor, domain.Forbidden("this person's access to the workspace was revoked")
 	}
+	p.Scopes = scopes
 	return domain.Actor{WorkspaceID: operator.WorkspaceID, Principal: p}, nil
 }
 
@@ -239,7 +241,7 @@ func (s *Service) CreateKey(ctx context.Context, a domain.Actor, principalID str
 			}
 		}
 		if p.ExternalID != "" && !a.Operator {
-			// An operator can widen its scopes later, and a key made now would silently gain them.
+			// Whoever holds a key acts as that person, outside the control of the operator.
 			return domain.Forbidden("%s has an external_id, so only an operator can create its keys; create a service without one and use its key instead", label(p))
 		}
 		// A key is a grant: whoever holds it can use every scope of the principal.

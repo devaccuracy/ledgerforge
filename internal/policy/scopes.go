@@ -29,18 +29,20 @@ func cleanScopes(scopes []string) ([]string, error) {
 // create authority outside its own tree, or approve payments.
 var humanScopes = []string{domain.ScopeAgentsManage, domain.ScopeApprovalsDecide}
 
-// effectiveScopes intersects scopes along the path. Children are created with a subset, but a
-// human's scopes can shrink later, and then everything below shrinks with it. humanScopes are
-// dropped below any agent, whatever the stored rows say.
+// effectiveScopes intersects scopes along the path. humanScopes are dropped below any agent,
+// whatever the stored rows say. A person's scopes arrive with each request and are not stored,
+// so they limit what the person can grant, but not what its children hold afterwards.
 func effectiveScopes(path []node) []string {
 	if len(path) == 0 {
 		return []string{}
 	}
-	held := slices.Clone(path[0].Principal.Scopes)
+	last := path[len(path)-1].Principal
+	limits := slices.DeleteFunc(slices.Clone(path), func(n node) bool { return isPerson(n.Principal) && n.Principal.ID != last.ID })
+	held := slices.Clone(limits[0].Principal.Scopes)
 	if slices.ContainsFunc(path, func(n node) bool { return n.Principal.Kind == domain.PrincipalAgent }) {
 		held = slices.DeleteFunc(held, func(scope string) bool { return slices.Contains(humanScopes, scope) })
 	}
-	for _, n := range path[1:] {
+	for _, n := range limits[1:] {
 		var next []string
 		for _, scope := range append([]string{domain.ScopeAll}, domain.AllScopes...) {
 			if slices.Contains(next, domain.ScopeAll) && covers(next, scope) {
@@ -55,10 +57,10 @@ func effectiveScopes(path []node) []string {
 	return append([]string{}, held...)
 }
 
-// narrowed limits the caller to what it holds now: its scopes may have shrunk since it was
-// authenticated. path is the caller's current delegation path.
+// narrowed limits the caller to what its path holds. A person that an operator acts for holds
+// the scopes of its request instead.
 func narrowed(a domain.Actor, path []node) domain.Actor {
-	if !a.Operator {
+	if !a.Operator && !(isPerson(a.Principal) && a.KeyID == "") {
 		a.Principal.Scopes = effectiveScopes(append(slices.Clone(path), node{Principal: a.Principal}))
 	}
 	return a
@@ -68,7 +70,7 @@ func narrowed(a domain.Actor, path []node) domain.Actor {
 // approvals:decide: otherwise a requester could make itself an approver.
 func checkGrant(a domain.Actor, scopes []string, parent []node) error {
 	if len(parent) > 0 {
-		held := effectiveScopes(parent)
+		held := effectiveScopes(append(slices.Clone(parent), node{Principal: domain.Principal{Scopes: scopes}}))
 		for _, scope := range scopes {
 			if !covers(held, scope) {
 				return domain.E(http.StatusUnprocessableEntity, domain.CodeScopeExceedsParent,

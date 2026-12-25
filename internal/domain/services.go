@@ -177,8 +177,9 @@ type DecideApproval struct {
 type AgentService interface {
 	// Authenticate resolves a bearer secret. Every failure is the same unauthenticated error.
 	Authenticate(ctx context.Context, secret string) (Actor, error)
-	// ActAsHuman finds or creates the human principal for externalID and sets its name and
-	// scopes. Only an operator may call it. The returned actor is not an operator.
+	// ActAsHuman finds or creates the human principal for externalID and sets its name.
+	// scopes are held by the returned actor only, and never stored. Only an operator may call it.
+	// The returned actor is not an operator.
 	ActAsHuman(ctx context.Context, operator Actor, externalID, name string, scopes []string) (Actor, error)
 
 	CreatePrincipal(ctx context.Context, a Actor, in CreatePrincipal) (Principal, error)

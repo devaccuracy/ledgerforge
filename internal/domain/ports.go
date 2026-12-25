@@ -97,6 +97,11 @@ type Admitter interface {
 	// a scheduled transfer comes due.
 	Authority(ctx context.Context, tx pgx.Tx, workspaceID, principalID string) (Actor, error)
 
+	// CheckCaller starts every write that none of the other checks cover. It makes a freeze or
+	// revocation of the caller, or of its key, wait until tx ends, and refuses a caller that is
+	// stopped already or lacks one of the scopes.
+	CheckCaller(ctx context.Context, tx pgx.Tx, actor Actor, scopes ...string) error
+
 	// Preview evaluates the request without locking, charging or writing.
 	Preview(ctx context.Context, q Querier, req AdmissionRequest) (PolicyOutcome, error)
 

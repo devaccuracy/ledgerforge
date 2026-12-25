@@ -50,22 +50,39 @@ func New(t testing.TB) *store.DB {
 	}
 	t.Cleanup(func() {
 		db.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		conn, err := pgx.Connect(ctx, admin)
-		if err != nil {
-			t.Logf("drop %s: %v", name, err)
-			return
-		}
-		defer conn.Close(ctx)
-		if _, err := conn.Exec(ctx, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)"); err != nil {
-			t.Logf("drop %s: %v", name, err)
-		}
+		Drop(t, name, u.String())
 	})
 	if _, err := db.Migrate(ctx); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	return db
+}
+
+// Drop removes a test database at address, and the role that Migrate created for it.
+func Drop(t testing.TB, name, address string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var role string
+	if conn, err := pgx.Connect(ctx, address); err == nil {
+		conn.QueryRow(ctx, `SELECT role FROM public.lf_tenant_role`).Scan(&role) //nolint:errcheck // missing if Migrate failed
+		conn.Close(ctx)
+	}
+	conn, err := pgx.Connect(ctx, os.Getenv("LF_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Logf("drop %s: %v", name, err)
+		return
+	}
+	defer conn.Close(ctx)
+	statements := []string{"DROP DATABASE IF EXISTS " + name + " WITH (FORCE)"}
+	if role != "" {
+		statements = append(statements, "DROP ROLE IF EXISTS "+pgx.Identifier{role}.Sanitize())
+	}
+	for _, sql := range statements {
+		if _, err := conn.Exec(ctx, sql); err != nil {
+			t.Logf("%s: %v", sql, err)
+		}
+	}
 }
 
 // Workspace inserts a workspace with USD (scale 2) and EUR (scale 2) and returns its ID.

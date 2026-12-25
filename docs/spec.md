@@ -75,9 +75,10 @@ schema in `internal/store/migrations` defines storage. If they disagree, fix the
   the original destination below its floor only if that account's floor allows it.
 - **Expiry.** A hold past `expires_at` is released by the worker and cannot be captured, even
   if the worker has not run yet.
-- **Scheduled transfers** are admitted at execution, under the policy and scopes in force then. A
-  transfer whose initiator lost `transfers:write`, or is frozen, or whose workspace is halted at that
-  moment fails for good, and the refusal is recorded in the same transaction.
+- **Scheduled transfers** are admitted at execution, under the policy in force then. A transfer
+  whose initiator is revoked or frozen, or whose workspace is halted at that moment fails for good,
+  and the refusal is recorded in the same transaction. Scopes were checked when it was scheduled:
+  taking a scope away from a person does not cancel what they scheduled, revoking or freezing them does.
 - **Batch** is one database transaction. One failure rolls back everything, and the error's
   details carry `index`. Policy denials in a batch are still recorded.
 - Transactions follow the lock order in `internal/domain/ports.go`.
@@ -94,8 +95,12 @@ schema in `internal/store/migrations` defines storage. If they disagree, fix the
   creation, and ignored for every principal with an agent on its path.
 - Only an operator can grant `approvals:decide`, or create a key for a principal that holds it.
   People get it through `Act-As`.
-- Only an operator can create keys for a principal with an `external_id`, because its scopes can
-  grow later. For automation, create a service without one and use its key.
+- **`Act-As` scopes belong to one request** and are not stored, so requests of one person with
+  different scopes do not affect each other. They limit what the person can grant in that request,
+  not what its children hold later. The stored scopes of a person, empty unless an operator created
+  the person with some, apply only to keys that an operator creates for the person.
+- Only an operator can create keys for a principal with an `external_id`, because a key acts as that
+  person without the operator. For automation, create a service without one and use its key.
 - Only an operator can revoke a person (a `human` with an `external_id`), directly or by revoking an
   ancestor, or change that person's policy. Everyone else, including the person, gets `forbidden`:
   people are managed by whoever runs LedgerForge. Freezing them stays allowed, because it can be lifted.
@@ -104,6 +109,7 @@ schema in `internal/store/migrations` defines storage. If they disagree, fix the
   could escape its own limits. It may still freeze others, which only reduces authority.
 - An action of a caller that is being frozen or revoked either finishes before the freeze or
   revocation returns, or is refused. The same holds for revoking a key and the requests that use it.
+  This covers every write: money, accounts, ledgers, assets, principals, keys, policies and webhooks.
 - Keys look like `lfk_<26 char id>_<43 char secret>`. Only a SHA-256 hash of the secret is
   stored; it has 256 random bits, so a slow hash adds nothing. Compare in constant time.
   Status, expiry and revocation are read from PostgreSQL on every request. A revoked
@@ -153,7 +159,8 @@ step the ancestor nearest the root is reported:
 - Above the threshold, funds are reserved, the transfer is `awaiting_approval`, and a pending
   approval is created, all in one transaction.
 - The decider needs `approvals:decide` and must be outside the requester's delegation tree
-  (different `root_id`), else `policy_self_approval`. An operator token may decide.
+  (different `root_id`), else `policy_self_approval`. An operator token
+  decides only with `Act-As`, so every decision names a person.
 - Approving re-checks steps 1, 2, 3, 5, 6 and 7 against the policy in force now, without charging
   again. If it no longer passes, the decision fails with that policy code and stays pending.
 - Repeating the same decision by the same actor returns the same result. A different decision
@@ -244,6 +251,10 @@ step the ancestor nearest the root is reported:
 
 ## Webhooks
 
+- An endpoint receives what `GET /v2/events` returns, so creating one, or changing its URL or event
+  types, needs `audit:read` besides `webhooks:manage`.
+- Revoking a principal disables the endpoints that it or its descendants created, with a
+  `webhook.updated` event, in the same transaction. Whoever has `webhooks:manage` can enable them again.
 - Deliveries are created by a database trigger with the event, so every enabled endpoint that wants the
   event gets one. A delivery that keeps failing is given up after the last attempt.
 - Body: `{"id","type","subject_id","actor_id","occurred_at","data"}`. Header
@@ -294,8 +305,8 @@ an operator. It chooses a workspace with `LedgerForge-Workspace: <id>`, and acts
 headers are rejected with 403 for any other credential. This is how Cloud records which human
 approved a payment.
 
-An operator without `Act-As` can administer a workspace but cannot move money: every transfer and
-capture belongs to a principal, so the audit trail always names one.
+An operator without `Act-As` can administer a workspace, freeze and halt, but cannot create or capture
+transfers or decide approvals: each belongs to a principal, so the audit trail always names one.
 
 ## MCP
 
@@ -315,6 +326,15 @@ that `verify` and `receipt verify` also accept, such as keys retired by rotation
 `LF_LOG_LEVEL`, `LF_MCP_ENABLED` (`true`), `LF_WEBHOOK_ALLOW_PRIVATE`, `LF_RATE_LIMIT_RPS` (per API key,
 and per client address for failed authentication; unset or 0 disables both).
 `ledgerforge serve` migrates, serves HTTP and runs the workers. `--no-workers` and `ledgerforge worker` split them.
+
+### Database access
+
+The login needs to own the database and to have CREATEROLE; it need not be a superuser. Requests run as
+a role that row-level security applies to. Every database has its own, named in `public.lf_tenant_role`,
+so deployments that share a server cannot read each other's data if they use different logins. `migrate`
+creates the role, creates it again after a restore, gives a copied database a new one, and repairs its
+grants. It also revokes CONNECT on the database from PUBLIC: grant it by name to any other login that
+needs it, such as one for backups. Dropping a database leaves its role behind.
 
 ## CLI
 

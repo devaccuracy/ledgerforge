@@ -28,7 +28,7 @@ func (s *Service) PutAsset(ctx context.Context, a domain.Actor, code string, sca
 	if scale < 0 || scale > maxScale {
 		return asset, domain.Invalid("scale must be between 0 and %d", maxScale)
 	}
-	err = s.write(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
+	err = s.change(ctx, a, func(tx pgx.Tx) error {
 		asset = domain.Asset{Code: code, Scale: scale, CreatedAt: store.Now()}
 		tag, err := tx.Exec(ctx, `INSERT INTO lf.assets (workspace_id, code, scale, created_at) VALUES ($1, $2, $3, $4)
 			ON CONFLICT (workspace_id, code) DO NOTHING`, a.WorkspaceID, code, scale, asset.CreatedAt)
@@ -97,7 +97,7 @@ func (s *Service) CreateLedger(ctx context.Context, a domain.Actor, in domain.Cr
 		return domain.Ledger{}, err
 	}
 	l := domain.Ledger{ID: store.NewID(store.PrefixLedger), Name: in.Name, Description: in.Description, Metadata: metadata, CreatedAt: store.Now()}
-	err = s.write(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
+	err = s.change(ctx, a, func(tx pgx.Tx) error {
 		q := &queue{Tx: tx}
 		q.add(`INSERT INTO lf.ledgers (id, workspace_id, name, description, metadata, created_at) VALUES ($1, $2, $3, $4, $5, $6)`,
 			l.ID, a.WorkspaceID, l.Name, l.Description, l.Metadata, l.CreatedAt)

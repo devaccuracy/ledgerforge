@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -23,7 +24,10 @@ var migrations embed.FS
 
 const migrationLock = 0x6c665f76325f6d67 // "lf_v2_mg"
 
-type DB struct{ Pool *pgxpool.Pool }
+type DB struct {
+	Pool *pgxpool.Pool
+	role atomic.Pointer[string] // see role.go
+}
 
 func Open(ctx context.Context, url string, maxConns int32) (*DB, error) {
 	cfg, err := pgxpool.ParseConfig(url)
@@ -43,13 +47,15 @@ func Open(ctx context.Context, url string, maxConns int32) (*DB, error) {
 		pool.Close()
 		return nil, fmt.Errorf("connect to database: %w", err)
 	}
-	return &DB{Pool: pool}, nil
+	db := &DB{Pool: pool}
+	_, _ = db.tenantRole(ctx) // fails before the first Migrate; the first request reports it
+	return db, nil
 }
 
 func (db *DB) Close() { db.Pool.Close() }
 
-// Migrate applies pending migrations in order, each in its own transaction. An advisory
-// lock makes concurrent startups safe.
+// Migrate applies pending migrations in order, each in its own transaction, and then creates or
+// repairs the tenant role. An advisory lock makes concurrent startups safe.
 func (db *DB) Migrate(ctx context.Context) (applied []string, err error) {
 	conn, err := db.Pool.Acquire(ctx)
 	if err != nil {
@@ -96,11 +102,16 @@ func (db *DB) Migrate(ctx context.Context) (applied []string, err error) {
 		}
 		applied = append(applied, name)
 	}
+	role, err := repairRole(ctx, conn)
+	if err != nil {
+		return applied, fmt.Errorf("tenant role: %w", err)
+	}
+	db.role.Store(&role)
 	return applied, nil
 }
 
 // InWorkspace runs fn in a READ COMMITTED transaction that can only see one workspace:
-// it switches to the lf_tenant role and sets lf.workspace_id for row-level security.
+// it switches to the tenant role and sets lf.workspace_id for row-level security.
 // Serialization failures and deadlocks are retried, so fn must have no side effects
 // outside the transaction.
 func (db *DB) InWorkspace(ctx context.Context, workspaceID string, fn func(pgx.Tx) error) error {
@@ -116,8 +127,12 @@ func (db *DB) inWorkspace(ctx context.Context, workspaceID string, opts pgx.TxOp
 	if workspaceID == "" {
 		return errors.New("store: a workspace is required")
 	}
+	role, err := db.tenantRole(ctx)
+	if err != nil {
+		return err
+	}
 	return db.retry(ctx, opts, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `SELECT set_config('lf.workspace_id', $1, true), set_config('role', 'lf_tenant', true)`, workspaceID); err != nil {
+		if _, err := tx.Exec(ctx, `SELECT set_config('lf.workspace_id', $1, true), set_config('role', $2, true)`, workspaceID, role); err != nil {
 			return err
 		}
 		return fn(tx)

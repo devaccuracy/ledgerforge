@@ -178,6 +178,9 @@ type denyFunc func(principal string, transfer domain.Transfer, refused *domain.E
 func (s *Service) decideApproval(ctx context.Context, tx pgx.Tx, a domain.Actor, id string, in domain.DecideApproval, deny denyFunc) (domain.Approval, error) {
 	var none domain.Approval
 	ws := a.WorkspaceID
+	if a.Operator { // like every movement of money, a decision names a person
+		return none, domain.Forbidden("an operator must act for a person to decide an approval; send LedgerForge-Act-As")
+	}
 	v, err := loadApproval(ctx, tx, ws, id, false)
 	if err != nil {
 		return none, err
@@ -196,21 +199,19 @@ func (s *Service) decideApproval(ctx context.Context, tx pgx.Tx, a domain.Actor,
 	}
 	requester, decider := fam.path(v.RequestedBy), fam.path(callerID(a))
 
-	if !a.Operator {
-		if len(decider) == 0 {
-			return none, domain.Forbidden("a principal is required to decide an approval")
-		}
-		if err := narrowed(a, decider).Require(domain.ScopeApprovalsDecide); err != nil {
-			return none, err
-		}
-		if root := requester[0].Principal.ID; root == decider[0].Principal.ID {
-			return none, deny(a.Principal.ID, transfer,
-				domain.Denied(domain.CodePolicySelfApproval, "an approval needs someone outside the delegation tree of %s", label(requester[len(requester)-1].Principal)).
-					With("principal_id", v.RequestedBy).With("root_id", root).With("rule", "independent_approval"))
-		}
-		if out := pathBlocked(decider); out != nil {
-			return none, deny(a.Principal.ID, transfer, refusal(*out))
-		}
+	if len(decider) == 0 {
+		return none, domain.Forbidden("a principal is required to decide an approval")
+	}
+	if err := narrowed(a, decider).Require(domain.ScopeApprovalsDecide); err != nil {
+		return none, err
+	}
+	if root := requester[0].Principal.ID; root == decider[0].Principal.ID {
+		return none, deny(a.Principal.ID, transfer,
+			domain.Denied(domain.CodePolicySelfApproval, "an approval needs someone outside the delegation tree of %s", label(requester[len(requester)-1].Principal)).
+				With("principal_id", v.RequestedBy).With("root_id", root).With("rule", "independent_approval"))
+	}
+	if out := pathBlocked(decider); out != nil {
+		return none, deny(a.Principal.ID, transfer, refusal(*out))
 	}
 
 	status, event := domain.ApprovalRejected, store.EventApprovalRejected

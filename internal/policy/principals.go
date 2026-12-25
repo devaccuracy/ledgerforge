@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"slices"
 
 	"github.com/jackc/pgx/v5"
@@ -174,6 +175,13 @@ func freeManager(scopes []string, path []node) bool {
 	return covers(scopes, domain.ScopeAgentsManage) && !hasPolicy(path)
 }
 
+// maybeManager is freeManager for someone who is not the caller. What a person held in the request
+// that set the stop is not known, so a person counts as one.
+func maybeManager(path []node) bool {
+	person := len(path) > 0 && isPerson(path[len(path)-1].Principal)
+	return !hasPolicy(path) && (person || covers(effectiveScopes(path), domain.ScopeAgentsManage))
+}
+
 // checkLift decides whether a caller may lift, or take over, a freeze or halt set by setter.
 // setterPath is the setter's delegation path, empty for an operator.
 func checkLift(a domain.Actor, caller []node, setter string, setterPath []node) error {
@@ -204,7 +212,7 @@ func outranks(a domain.Actor, caller []node, setter string, setterPath []node) b
 	case containsPrincipal(caller, setter):
 		return false
 	}
-	return freeManager(a.Principal.Scopes, caller) && !freeManager(effectiveScopes(setterPath), setterPath)
+	return freeManager(a.Principal.Scopes, caller) && !maybeManager(setterPath)
 }
 
 // checkTakeOver decides what happens to a second freeze or halt. Repeating one's own changes
@@ -378,6 +386,9 @@ func (s *Service) RevokePrincipal(ctx context.Context, a domain.Actor, id string
 		if err != nil {
 			return err
 		}
+		if err := disableEndpoints(ctx, tx, a, id); err != nil {
+			return err
+		}
 		for _, p := range revoked {
 			if !a.Operator && isPerson(p) {
 				return errPeople()
@@ -408,4 +419,36 @@ func (s *Service) RevokePrincipal(ctx context.Context, a domain.Actor, id string
 		return nil
 	})
 	return out, err
+}
+
+// disableEndpoints stops the webhook endpoints that id or its descendants created: they would go
+// on sending every event to whoever holds them. The event has the payload of a change made
+// through the webhook service.
+func disableEndpoints(ctx context.Context, tx pgx.Tx, a domain.Actor, id string) error {
+	rows, err := tx.Query(ctx, subtreeCTE+`
+		UPDATE lf.webhook_endpoints w SET enabled = false
+		WHERE w.workspace_id = $1 AND w.enabled AND EXISTS (SELECT 1 FROM lf.events e
+			WHERE e.workspace_id = $1 AND e.subject_type = 'webhook' AND e.subject_id = w.id
+				AND e.type = $3 AND e.actor_id IN (SELECT id FROM subtree))
+		RETURNING w.id, w.url, w.event_types, w.created_at`, a.WorkspaceID, id, store.EventWebhookCreated)
+	if err != nil {
+		return err
+	}
+	endpoints, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (e domain.WebhookEndpoint, err error) {
+		return e, row.Scan(&e.ID, &e.URL, &e.EventTypes, &e.CreatedAt)
+	})
+	if err != nil {
+		return err
+	}
+	for _, e := range endpoints {
+		host := "" // only this part of the URL is journaled, because the rest may hold a token
+		if u, err := url.Parse(e.URL); err == nil {
+			host = u.Host
+		}
+		payload := map[string]any{"id": e.ID, "host": host, "event_types": e.EventTypes, "enabled": false, "created_at": e.CreatedAt.UTC()}
+		if _, err := store.Append(ctx, tx, a.WorkspaceID, store.EventWebhookUpdated, e.ID, actorID(a), payload); err != nil {
+			return err
+		}
+	}
+	return nil
 }

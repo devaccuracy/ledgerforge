@@ -268,6 +268,32 @@ func requireActive(a domain.Actor, path []node) error {
 	return nil
 }
 
+// CheckCaller takes the caller's gates, checks that neither it nor its key has been stopped, and
+// that it holds scopes. Every write outside this package that passes no other gated check starts
+// with it. A halt stops money, not administration, so it does not refuse.
+func CheckCaller(ctx context.Context, tx pgx.Tx, a domain.Actor, scopes ...string) error {
+	fam, err := loadFamily(ctx, tx, a, true, callerID(a))
+	if err != nil {
+		return err
+	}
+	path := fam.path(callerID(a))
+	if err := requireActive(a, path); err != nil {
+		return err
+	}
+	a = narrowed(a, path)
+	for _, scope := range scopes {
+		if err := a.Require(scope); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CheckCaller implements domain.Admitter for packages that do not import this one.
+func (s *Service) CheckCaller(ctx context.Context, tx pgx.Tx, a domain.Actor, scopes ...string) error {
+	return CheckCaller(ctx, tx, a, scopes...)
+}
+
 // loadManaged loads a target and the caller, and checks that the caller may manage the target.
 // The returned actor holds only what the caller holds now.
 func loadManaged(ctx context.Context, q domain.Querier, a domain.Actor, target string) (now domain.Actor, caller, path []node, err error) {

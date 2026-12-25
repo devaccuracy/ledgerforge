@@ -602,7 +602,7 @@ func TestApprovalIndependence(t *testing.T) {
 	requester := f.actor(domain.PrincipalService, &parent, decide)
 	child := f.actor(domain.PrincipalService, &requester, decide)
 	sibling := f.actor(domain.PrincipalService, &parent, decide)
-	other := f.actor(domain.PrincipalHuman, nil, decide)
+	other, third := f.actor(domain.PrincipalHuman, nil, decide), f.actor(domain.PrincipalHuman, nil, decide)
 	noScope := f.actor(domain.PrincipalHuman, nil, domain.ScopeAll)
 	f.policy(root, usd(func(r *domain.Rule) { r.ApprovalAbove = amt(100) }))
 	ask := func() string {
@@ -640,7 +640,7 @@ func TestApprovalIndependence(t *testing.T) {
 	}
 	_, err = f.s.DecideApproval(f.ctx, other, id, domain.DecideApproval{Approve: false})
 	f.code(err, domain.CodeInvalidState)
-	_, err = f.s.DecideApproval(f.ctx, f.op, id, domain.DecideApproval{Approve: true}) // same decision, other actor
+	_, err = f.s.DecideApproval(f.ctx, third, id, domain.DecideApproval{Approve: true}) // same decision, other actor
 	f.code(err, domain.CodeInvalidState)
 	if n := f.count(`SELECT count(*) FROM lf.events WHERE type LIKE 'approval.%' AND subject_id = $1`, id); n != 2 {
 		t.Errorf("%d approval events, want requested and approved", n)
@@ -648,9 +648,9 @@ func TestApprovalIndependence(t *testing.T) {
 
 	before := f.used(root, "lifetime", store.Now())
 	id = ask()
-	v, err = f.s.DecideApproval(f.ctx, f.op, id, domain.DecideApproval{Approve: false, Reason: "no"})
+	v, err = f.s.DecideApproval(f.ctx, third, id, domain.DecideApproval{Approve: false, Reason: "no"})
 	f.must(err)
-	if v.Status != domain.ApprovalRejected || v.DecidedBy != "operator" || v.Transfer.Status != domain.StatusRejected {
+	if v.Status != domain.ApprovalRejected || v.DecidedBy != third.Principal.ID || v.Transfer.Status != domain.StatusRejected {
 		t.Errorf("rejected %+v", v)
 	}
 	f.wantUsed(root, "lifetime", store.Now(), before) // rejecting returned the budget
@@ -713,7 +713,6 @@ func TestApprovalIsRecheckedWhenDecided(t *testing.T) {
 
 	f.policy(agent, usd(func(r *domain.Rule) { r.MaxTransfer = amt(119) }))
 	f.code(approve(human), domain.CodePolicyMaxTransfer)
-	f.code(approve(f.op), domain.CodePolicyMaxTransfer) // operators approve within policy too
 	pending()
 	f.policy(agent, domain.PolicyDocument{Rules: []domain.Rule{{Asset: "EUR"}}})
 	f.code(approve(human), domain.CodePolicyAssetNotAllowed)
@@ -733,8 +732,8 @@ func TestApprovalIsRecheckedWhenDecided(t *testing.T) {
 	_, err = f.s.ResumeWorkspace(f.ctx, f.op)
 	f.must(err)
 	pending()
-	if n := f.count(`SELECT count(*) FROM lf.admissions WHERE decision = 'denied' AND transfer_id = $1`, tr.ID); n != 7 {
-		t.Errorf("%d refused decisions recorded, want 7", n)
+	if n := f.count(`SELECT count(*) FROM lf.admissions WHERE decision = 'denied' AND transfer_id = $1`, tr.ID); n != 6 {
+		t.Errorf("%d refused decisions recorded, want 6", n)
 	}
 
 	_, err = f.db.Pool.Exec(f.ctx, `UPDATE lf.approvals SET expires_at = now() - interval '1 second' WHERE id = $1`, tr.ApprovalID)
@@ -1140,6 +1139,7 @@ func TestTenantIsolation(t *testing.T) {
 
 	ws := storetest.Workspace(t, f.db)
 	stranger := domain.Actor{WorkspaceID: ws, Operator: true} // the most powerful caller there is
+	approver := storetest.Actor(t, f.db, ws, domain.PrincipalHuman, nil, domain.ScopeApprovalsDecide)
 	id := agent.Principal.ID
 	for name, call := range map[string]func() error{
 		"get":      func() error { _, err := f.s.GetPrincipal(f.ctx, stranger, id); return err },
@@ -1153,7 +1153,7 @@ func TestTenantIsolation(t *testing.T) {
 		"view":     func() error { _, err := f.s.EffectivePolicy(f.ctx, stranger, id); return err },
 		"approval": func() error { _, err := f.s.GetApproval(f.ctx, stranger, tr.ApprovalID); return err },
 		"approve": func() error {
-			_, err := f.s.DecideApproval(f.ctx, stranger, tr.ApprovalID, domain.DecideApproval{Approve: true})
+			_, err := f.s.DecideApproval(f.ctx, approver, tr.ApprovalID, domain.DecideApproval{Approve: true})
 			return err
 		},
 		"child": func() error {
@@ -1169,7 +1169,7 @@ func TestTenantIsolation(t *testing.T) {
 	f.must(err)
 	admissions, err := f.s.ListAdmissions(f.ctx, stranger, domain.AdmissionFilter{})
 	f.must(err)
-	if len(principals.Data)+len(admissions.Data) != 0 {
+	if len(principals.Data) != 1 || principals.Data[0].ID != approver.Principal.ID || len(admissions.Data) != 0 {
 		t.Error("lists leak another workspace")
 	}
 	_, err = f.s.HaltWorkspace(f.ctx, stranger, "")

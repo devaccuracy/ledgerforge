@@ -1530,7 +1530,7 @@ paths:
       operationId: revokeAgent
       tags:
         - Agents
-      summary: Disable a principal, its descendants and their keys for good
+      summary: Disable a principal, its descendants, their keys and the webhook endpoints they created
       description: 'Scope: `agents:manage`, or `agents:delegate` over your descendants.'
       parameters:
         - name: id
@@ -1973,7 +1973,7 @@ paths:
         - Approvals
       summary: Approve a waiting transfer
       description: 'Repeating the same decision is safe. A different decision after one was made gives `invalid_state`.
-        Scope: `approvals:decide`, from outside the requester''s delegation tree.'
+        Scope: `approvals:decide`, from outside the requester''s delegation tree. An operator must send `LedgerForge-Act-As`.'
       parameters:
         - name: id
           in: path
@@ -2021,7 +2021,7 @@ paths:
         - Approvals
       summary: Reject a waiting transfer
       description: 'Repeating the same decision is safe. A different decision after one was made gives `invalid_state`.
-        Scope: `approvals:decide`, from outside the requester''s delegation tree.'
+        Scope: `approvals:decide`, from outside the requester''s delegation tree. An operator must send `LedgerForge-Act-As`.'
       parameters:
         - name: id
           in: path
@@ -2239,7 +2239,8 @@ paths:
       tags:
         - Webhooks
       summary: Register an endpoint
-      description: 'Scope: `webhooks:manage`.'
+      description: 'Scopes: `webhooks:manage` and `audit:read`, because an endpoint receives every event it asks for.
+        Revoking the principal that created it disables it.'
       requestBody:
         required: true
         content:
@@ -2662,7 +2663,8 @@ components:
       in: header
       name: LedgerForge-Act-As
       description: 'Base64url JSON `{"id","name","scopes"}`: act as this person, with these scopes, instead of as
-        the operator. Moving money needs it, because every transfer belongs to a principal.'
+        the operator. The scopes hold for this request only. Moving money and deciding approvals need it, because each
+        belongs to a principal.'
   parameters:
     limit:
       name: limit
@@ -3410,6 +3412,7 @@ components:
           type: integer
         scopes:
           type: array
+          description: For a person that an operator acts for, the scopes come with each request instead, and this is empty.
           items:
             $ref: '#/components/schemas/Scope'
         status:

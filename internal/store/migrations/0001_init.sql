@@ -422,33 +422,17 @@ END $$;
 CREATE TRIGGER principals_guard BEFORE UPDATE ON lf.principals
     FOR EACH ROW EXECUTE FUNCTION lf.guard_principal_update();
 
--- Tenant isolation. Request transactions run as lf_tenant with lf.workspace_id set,
--- so a query that forgets its workspace filter still cannot see another tenant.
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'lf_tenant') THEN
-        CREATE ROLE lf_tenant NOLOGIN NOBYPASSRLS;
-    END IF;
-    EXECUTE format('GRANT lf_tenant TO %I', current_user);
-END $$;
-GRANT USAGE ON SCHEMA lf TO lf_tenant;
-GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA lf TO lf_tenant;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA lf TO lf_tenant;
-GRANT DELETE ON lf.policies TO lf_tenant;
-REVOKE INSERT ON lf.workspaces FROM lf_tenant;
-REVOKE UPDATE ON lf.entries, lf.captures, lf.checkpoints, lf.chain_heads, lf.sealing_stops FROM lf_tenant;
-REVOKE INSERT ON lf.checkpoints, lf.chain_heads, lf.sealing_stops FROM lf_tenant;
--- Only the sealer, which does not run as lf_tenant, may set seq, prev_hash and hash.
-REVOKE INSERT, UPDATE ON lf.events FROM lf_tenant;
-GRANT INSERT (id, workspace_id, type, subject_type, subject_id, actor_id, payload, occurred_at) ON lf.events TO lf_tenant;
-
+-- Tenant isolation. Request transactions run as this database's own tenant role, created and
+-- granted by internal/store/role.go, with lf.workspace_id set. So a query that forgets its
+-- workspace filter still cannot see another tenant. The policies name no role, so that a
+-- database can be restored where the role does not exist yet.
 DO $$
 DECLARE t text;
 BEGIN
     FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'lf' LOOP
         EXECUTE format('ALTER TABLE lf.%I ENABLE ROW LEVEL SECURITY', t);
         EXECUTE format(
-            'CREATE POLICY tenant_isolation ON lf.%I TO lf_tenant USING (%I = current_setting(''lf.workspace_id'', true)) WITH CHECK (%I = current_setting(''lf.workspace_id'', true))',
+            'CREATE POLICY tenant_isolation ON lf.%I USING (%I = current_setting(''lf.workspace_id'', true)) WITH CHECK (%I = current_setting(''lf.workspace_id'', true))',
             t,
             CASE WHEN t = 'workspaces' THEN 'id' ELSE 'workspace_id' END,
             CASE WHEN t = 'workspaces' THEN 'id' ELSE 'workspace_id' END);

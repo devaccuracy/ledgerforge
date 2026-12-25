@@ -147,6 +147,10 @@ func (f *fakeAdmitter) Authority(ctx context.Context, tx pgx.Tx, workspaceID, pr
 	return a, nil
 }
 
+func (f *fakeAdmitter) CheckCaller(context.Context, pgx.Tx, domain.Actor, ...string) error {
+	return nil
+}
+
 func (f *fakeAdmitter) LockBudgets(_ context.Context, _ pgx.Tx, reqs []domain.AdmissionRequest) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

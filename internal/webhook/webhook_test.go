@@ -39,7 +39,7 @@ type fixture struct {
 
 func newFixture(t *testing.T, db *store.DB) *fixture {
 	ws := storetest.Workspace(t, db)
-	return &fixture{t, db, New(db, Options{AllowPrivate: true}), storetest.Actor(t, db, ws, domain.PrincipalService, nil, domain.ScopeWebhooksManage)}
+	return &fixture{t, db, New(db, Options{AllowPrivate: true}), storetest.Actor(t, db, ws, domain.PrincipalService, nil, domain.ScopeWebhooksManage, domain.ScopeAuditRead)}
 }
 
 func (f *fixture) endpoint(url string, types ...string) domain.WebhookEndpoint {
