@@ -5,7 +5,7 @@
 // # Freeze and halt against transfers in progress
 //
 // Every principal and workspace has a gate: a transaction-level advisory lock. Anything that
-// moves money (Admit, CheckSettle, DecideApproval) takes the gates of the workspace and of every
+// moves money (LockBudgets, Admit, CheckSettle, DecideApproval) takes the gates of the workspace and of every
 // principal on the paths involved in SHARED mode, and only then reads their rows, also FOR SHARE.
 // Freeze, revoke, halt and policy changes take the one gate they change in EXCLUSIVE mode. Like
 // everything else that changes authority, they also take the gates of the caller's own path in

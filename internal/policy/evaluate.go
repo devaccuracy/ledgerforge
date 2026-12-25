@@ -131,12 +131,15 @@ func pathBlocked(path []node) *domain.PolicyOutcome {
 				"%s is frozen, which stops it and everything it delegated to", label(n.Principal))
 			return &out
 		case domain.PrincipalRevoked:
-			out := deny(domain.CodePolicyDenied, n.Principal.ID, "revoked", nil,
-				"%s is permanently revoked", label(n.Principal))
+			out := revokedOutcome(n.Principal)
 			return &out
 		}
 	}
 	return nil
+}
+
+func revokedOutcome(p domain.Principal) domain.PolicyOutcome {
+	return deny(domain.CodePolicyDenied, p.ID, "revoked", nil, "%s is permanently revoked", label(p))
 }
 
 // evaluate decides one transfer. It is pure: the same input always gives the same outcome.
