@@ -1,0 +1,4357 @@
+# The LedgerForge HTTP API. api/openapi_test.go checks this file against the router and the Go types.
+openapi: 3.1.0
+info:
+  title: LedgerForge API
+  version: 2.0.0
+  license:
+    name: See LICENSE
+    url: https://github.com/devaccuracy/ledgerforge/blob/main/LICENSE
+  description: |
+    A double-entry ledger where AI agents are first-class actors.
+
+    **Input is strict.** Unknown, duplicate or misspelt fields are refused with 400, and so are unknown,
+    repeated or invalid query parameters: a mistyped filter never returns everything. Bodies are at
+    most 1 MiB (413).
+
+    **Amounts** are strings of minor units: `"1250"` is 12.50 USD.
+
+    **Unsupported methods** on a known path give 405 with an `Allow` header and code `invalid_request`.
+    Unknown paths give 404 with code `not_found`.
+
+    **Lists** are newest first. Send `next_cursor` back as `cursor` until it is empty.
+
+    **Retries.** Reads are safe to repeat. Creating and reversing transfers are safe to repeat with the
+    same `reference`.
+servers:
+  - url: http://localhost:8420
+security:
+  - apiKey: []
+  - operatorToken: []
+    operatorWorkspace: []
+  - operatorToken: []
+    operatorWorkspace: []
+    operatorActAs: []
+tags:
+  - name: System
+  - name: Workspace
+  - name: Accounts
+  - name: Transfers
+  - name: Agents
+  - name: Policies
+  - name: Approvals
+  - name: Audit
+  - name: Webhooks
+  - name: Operator
+paths:
+  /healthz:
+    get:
+      operationId: health
+      tags:
+        - System
+      summary: Is the process running
+      security: []
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - status
+                properties:
+                  status:
+                    type: string
+              example:
+                status: ok
+  /readyz:
+    get:
+      operationId: ready
+      tags:
+        - System
+      summary: Can it reach the database
+      security: []
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - status
+                properties:
+                  status:
+                    type: string
+              example:
+                status: ready
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v2/me:
+    get:
+      operationId: getMe
+      tags:
+        - System
+      summary: Who am I, and what may I spend
+      description: 'Scope: any credential.'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Me'
+              example:
+                workspace_id: wsp_01jz3v8k2m0000000000000001
+                operator: false
+                key_id: key_01jz3v8k2m0000000000000001
+                principal:
+                  id: prn_01jz3v8k2m0000000000000001
+                  kind: agent
+                  name: Purchasing agent
+                  root_id: prn_01jz3v8k2m0000000000000001
+                  depth: 0
+                  scopes:
+                    - ledger:read
+                    - transfers:read
+                    - transfers:write
+                  status: active
+                  metadata: {}
+                  created_at: "2026-01-31T09:00:00Z"
+                effective_policy:
+                  principal_id: prn_01jz3v8k2m0000000000000001
+                  unrestricted: false
+                  document:
+                    rules:
+                      - asset: USD
+                        max_transfer: '50000'
+                        daily_limit: '200000'
+                        approval_above: '10000'
+                    destination_ledgers:
+                      - led_01jz3v8k2m0000000000000001
+                    require_intent: true
+                  inherited_from: []
+                  frozen: false
+                  budgets:
+                    - principal_id: prn_01jz3v8k2m0000000000000001
+                      asset: USD
+                      window: day
+                      limit: '200000'
+                      used: '1250'
+                      remaining: '198750'
+                      transfers_used: 1
+                      resets_at: "2026-02-01T00:00:00Z"
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/workspace:
+    get:
+      operationId: getWorkspace
+      tags:
+        - Workspace
+      summary: Get the workspace
+      description: 'Scope: any credential.'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Workspace'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/workspace/halt:
+    post:
+      operationId: haltWorkspace
+      tags:
+        - Workspace
+      summary: Stop all new transfers
+      description: 'Refuses every new transfer, capture and approval for every caller. Releases and reads still
+        work. Money already sent on an external rail cannot be recalled. Scope: `agents:manage`.'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Reason'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Workspace'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/workspace/resume:
+    post:
+      operationId: resumeWorkspace
+      tags:
+        - Workspace
+      summary: End a halt
+      description: 'Scope: `agents:manage`.'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Workspace'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/assets:
+    get:
+      operationId: listAssets
+      tags:
+        - Accounts
+      summary: List assets
+      description: 'Returns everything in one page. Scope: `ledger:read`.'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Asset'
+                  next_cursor:
+                    type: string
+                    description: Send it as `cursor` for the next page. Empty on the last page.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/assets/{code}:
+    put:
+      operationId: putAsset
+      tags:
+        - Accounts
+      summary: Define an asset
+      description: 'The scale cannot change once it is set. Scope: `ledger:write`.'
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema:
+            type: string
+            examples:
+              - USD
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - scale
+              properties:
+                scale:
+                  type: integer
+                  minimum: 0
+                  maximum: 18
+              additionalProperties: false
+              examples:
+                - scale: 2
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Asset'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/ledgers:
+    post:
+      operationId: createLedger
+      tags:
+        - Accounts
+      summary: Create a ledger
+      description: 'Scope: `ledger:write`.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateLedger'
+      responses:
+        '201':
+          description: Created
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ledger'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+    get:
+      operationId: listLedgers
+      tags:
+        - Accounts
+      summary: List ledgers
+      description: 'Scope: `ledger:read`.'
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/cursor'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Ledger'
+                  next_cursor:
+                    type: string
+                    description: Send it as `cursor` for the next page. Empty on the last page.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/ledgers/{id}:
+    get:
+      operationId: getLedger
+      tags:
+        - Accounts
+      summary: Get a ledger
+      description: 'Scope: `ledger:read`.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ledger'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/accounts:
+    post:
+      operationId: createAccount
+      tags:
+        - Accounts
+      summary: Create an account
+      description: 'Scope: `ledger:write`.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAccount'
+      responses:
+        '201':
+          description: Created
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+    get:
+      operationId: listAccounts
+      tags:
+        - Accounts
+      summary: List accounts
+      description: 'Scope: `ledger:read`.'
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/cursor'
+        - name: ledger_id
+          in: query
+          schema:
+            type: string
+        - name: asset
+          in: query
+          schema:
+            type: string
+        - name: code
+          in: query
+          schema:
+            type: string
+        - name: search
+          in: query
+          description: Matches name, code or ID, ignoring case.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Account'
+                  next_cursor:
+                    type: string
+                    description: Send it as `cursor` for the next page. Empty on the last page.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/accounts/{id}:
+    get:
+      operationId: getAccount
+      tags:
+        - Accounts
+      summary: Get an account
+      description: 'Scope: `ledger:read`.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Account ID, or `@` followed by its code.
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+    patch:
+      operationId: updateAccount
+      tags:
+        - Accounts
+      summary: Change an account
+      description: 'Freeze, close, rename, or change the floor or metadata. Scope: `ledger:write`.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Account ID, or `@` followed by its code.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateAccount'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/accounts/{id}/balances:
+    get:
+      operationId: getBalances
+      tags:
+        - Accounts
+      summary: Get balances, now or in the past
+      description: 'Scope: `ledger:read`.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Account ID, or `@` followed by its code.
+        - name: at
+          in: query
+          description: Replay posted entries effective up to this time. Held counters are then zero. Without it
+            you get the live balances, with holds.
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Balances'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/accounts/{id}/entries:
+    get:
+      operationId: listEntries
+      tags:
+        - Accounts
+      summary: List the entries of an account
+      description: 'Scope: `ledger:read`.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Account ID, or `@` followed by its code.
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/cursor'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Entry'
+                  next_cursor:
+                    type: string
+                    description: Send it as `cursor` for the next page. Empty on the last page.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/transfers:
+    post:
+      operationId: createTransfer
+      tags:
+        - Transfers
+      summary: Move or reserve money
+      description: 'Safe to retry: the same `reference` with the same details returns the original transfer. Different
+        details give `reference_conflict`. Scope: `transfers:write`.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTransfer'
+      responses:
+        '200':
+          description: The transfer already existed with the same details
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Idempotent-Replayed:
+              description: Always `true` here.
+              schema:
+                type: string
+                const: 'true'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfer'
+        '201':
+          description: The new transfer, posted, held or scheduled
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfer'
+        '202':
+          description: The funds are reserved, and nothing moves until somebody independent approves
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfer'
+              example:
+                id: trf_01jz3v8k2m0000000000000001
+                reference: invoice-4417
+                kind: transfer
+                mode: post
+                status: awaiting_approval
+                description: Invoice 4417
+                legs:
+                  - source: acc_01jz3v8k2m0000000000000001
+                    destination: acc_01jz3v8k2m0000000000000002
+                    asset: USD
+                    amount: '1250'
+                    captured: '0'
+                    released: '0'
+                    reversed: '0'
+                initiated_by: prn_01jz3v8k2m0000000000000001
+                admission_id: adm_01jz3v8k2m0000000000000001
+                intent:
+                  rationale: Invoice 4417 is due today
+                effective_at: "2026-01-31T09:00:00Z"
+                metadata: {}
+                created_at: "2026-01-31T09:00:00Z"
+                updated_at: "2026-01-31T09:00:00Z"
+                approval_id: apr_01jz3v8k2m0000000000000001
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+    get:
+      operationId: listTransfers
+      tags:
+        - Transfers
+      summary: List transfers
+      description: 'Scope: `transfers:read`.'
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/cursor'
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/TransferStatus'
+        - name: account_id
+          in: query
+          schema:
+            type: string
+        - name: initiated_by
+          in: query
+          schema:
+            type: string
+        - name: search
+          in: query
+          description: Matches reference, description or ID.
+          schema:
+            type: string
+        - name: since
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: until
+          in: query
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Transfer'
+                  next_cursor:
+                    type: string
+                    description: Send it as `cursor` for the next page. Empty on the last page.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/transfers/{id}:
+    get:
+      operationId: getTransfer
+      tags:
+        - Transfers
+      summary: Get a transfer
+      description: 'Scope: `transfers:read`.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Transfer ID, or `ref:` followed by its reference (percent-encode slashes).
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfer'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/transfers/preview:
+    post:
+      operationId: previewTransfer
+      tags:
+        - Transfers
+      summary: Check a transfer without making it
+      description: 'Scope: `transfers:write`.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTransfer'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Preview'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/transfers/batch:
+    post:
+      operationId: createTransferBatch
+      tags:
+        - Transfers
+      summary: Make up to 500 transfers, all or none
+      description: 'One failure undoes everything, and `details.index` names it. Scope: `transfers:write`.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - transfers
+              properties:
+                transfers:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/CreateTransfer'
+                  maxItems: 500
+              additionalProperties: false
+              examples:
+                - transfers:
+                    - reference: invoice-4417
+                      source: '@cash'
+                      destination: acc_01jz3v8k2m0000000000000002
+                      asset: USD
+                      amount: '1250'
+                      description: Invoice 4417
+                      intent:
+                        rationale: Invoice 4417 is due today
+      responses:
+        '201':
+          description: All transfers, in the order sent. Always 201, also when some of them replay or await approval,
+            so read each `status`.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Transfer'
+                  next_cursor:
+                    type: string
+                    description: Send it as `cursor` for the next page. Empty on the last page.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/transfers/{id}/capture:
+    post:
+      operationId: captureTransfer
+      tags:
+        - Transfers
+      summary: Pay some or all of a hold
+      description: 'Without a body, captures everything. What is not captured is released unless `keep_open` is
+        true. **Not idempotent** with `keep_open`: read the transfer before you retry. Scope: `transfers:write`.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaptureTransfer'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfer'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/transfers/{id}/release:
+    post:
+      operationId: releaseTransfer
+      tags:
+        - Transfers
+      summary: Cancel a transfer that has not been posted
+      description: 'Scope: `transfers:write`.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfer'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/transfers/{id}/reverse:
+    post:
+      operationId: reverseTransfer
+      tags:
+        - Transfers
+      summary: Return money from a posted transfer
+      description: 'Creates a new transfer in the opposite direction, subject to your policy. The `reference` makes
+        it safe to retry. Scope: `transfers:write`.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReverseTransfer'
+      responses:
+        '200':
+          description: The transfer already existed with the same details
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Idempotent-Replayed:
+              description: Always `true` here.
+              schema:
+                type: string
+                const: 'true'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfer'
+        '201':
+          description: The reversal, posted, held or scheduled
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfer'
+        '202':
+          description: The funds are reserved, and nothing moves until somebody independent approves
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfer'
+              example:
+                id: trf_01jz3v8k2m0000000000000001
+                reference: invoice-4417
+                kind: transfer
+                mode: post
+                status: awaiting_approval
+                description: Invoice 4417
+                legs:
+                  - source: acc_01jz3v8k2m0000000000000001
+                    destination: acc_01jz3v8k2m0000000000000002
+                    asset: USD
+                    amount: '1250'
+                    captured: '0'
+                    released: '0'
+                    reversed: '0'
+                initiated_by: prn_01jz3v8k2m0000000000000001
+                admission_id: adm_01jz3v8k2m0000000000000001
+                intent:
+                  rationale: Invoice 4417 is due today
+                effective_at: "2026-01-31T09:00:00Z"
+                metadata: {}
+                created_at: "2026-01-31T09:00:00Z"
+                updated_at: "2026-01-31T09:00:00Z"
+                approval_id: apr_01jz3v8k2m0000000000000001
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/transfers/{id}/reverse/preview:
+    post:
+      operationId: previewReversal
+      tags:
+        - Transfers
+      summary: Check a reversal without making it
+      description: 'Scope: `transfers:write`.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReverseTransfer'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Preview'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/transfers/{id}/receipts:
+    get:
+      operationId: listReceipts
+      tags:
+        - Audit
+      summary: Get receipts for a transfer
+      description: 'One per sealed event of the transfer and its approval, in one page. While any is unsealed you
+        get `invalid_state` with `details.pending`; try again in a few seconds. Scope: `audit:read`.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Receipt'
+                  next_cursor:
+                    type: string
+                    description: Send it as `cursor` for the next page. Empty on the last page.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/agents:
+    post:
+      operationId: createAgent
+      tags:
+        - Agents
+      summary: Create an agent, service or human
+      description: 'Scope: `agents:delegate` for children of yourself, `agents:manage` for any.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePrincipal'
+      responses:
+        '201':
+          description: Created
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Principal'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+    get:
+      operationId: listAgents
+      tags:
+        - Agents
+      summary: List principals
+      description: 'Scope: `agents:read`; without it you see yourself and your descendants.'
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/cursor'
+        - name: kind
+          in: query
+          schema:
+            $ref: '#/components/schemas/PrincipalKind'
+        - name: parent_id
+          in: query
+          schema:
+            type: string
+        - name: root_id
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Principal'
+                  next_cursor:
+                    type: string
+                    description: Send it as `cursor` for the next page. Empty on the last page.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/agents/{id}:
+    get:
+      operationId: getAgent
+      tags:
+        - Agents
+      summary: Get a principal
+      description: 'Scope: `agents:read`, or yourself and your descendants.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Principal'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/agents/{id}/freeze:
+    post:
+      operationId: freezeAgent
+      tags:
+        - Agents
+      summary: Freeze a principal and everything it delegated to
+      description: 'Blocks new transfers, captures and approvals at once. Open holds stay reserved. Scope: `agents:manage`,
+        or `agents:delegate` over your descendants. An agent may freeze itself.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Reason'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Principal'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/agents/{id}/unfreeze:
+    post:
+      operationId: unfreezeAgent
+      tags:
+        - Agents
+      summary: Unfreeze a principal
+      description: 'Nobody can unfreeze themselves, or undo a freeze set by an ancestor or operator. Scope: `agents:manage`,
+        or `agents:delegate` over your descendants.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Principal'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/agents/{id}/revoke:
+    post:
+      operationId: revokeAgent
+      tags:
+        - Agents
+      summary: Disable a principal, its descendants and their keys for good
+      description: 'Scope: `agents:manage`, or `agents:delegate` over your descendants.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Principal'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/agents/{id}/keys:
+    post:
+      operationId: createKey
+      tags:
+        - Agents
+      summary: Create an API key
+      description: 'Scope: `agents:manage`, or your own descendants.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateKey'
+      responses:
+        '201':
+          description: Created. This is the only response with `secret`.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIKey'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+    get:
+      operationId: listKeys
+      tags:
+        - Agents
+      summary: List API keys
+      description: 'Returns everything in one page, without secrets. Scope: `agents:manage`, or your own descendants.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/APIKey'
+                  next_cursor:
+                    type: string
+                    description: Send it as `cursor` for the next page. Empty on the last page.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/keys/{id}:
+    delete:
+      operationId: revokeKey
+      tags:
+        - Agents
+      summary: Revoke an API key
+      description: 'Scope: `agents:manage`, or your own descendants.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIKey'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/agents/{id}/policy:
+    get:
+      operationId: getPolicy
+      tags:
+        - Policies
+      summary: Get the policy attached to a principal
+      description: 'Scope: `agents:read`, or yourself and your descendants.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+    put:
+      operationId: putPolicy
+      tags:
+        - Policies
+      summary: Set a policy
+      description: 'A child policy may only narrow what its ancestors allow, else `policy_exceeds_parent`. Scope:
+        `agents:manage`, or your own descendants.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PolicyDocument'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+    delete:
+      operationId: deletePolicy
+      tags:
+        - Policies
+      summary: Remove a policy
+      description: 'Scope: `agents:manage`, or your own descendants.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Done
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/agents/{id}/effective-policy:
+    get:
+      operationId: getEffectivePolicy
+      tags:
+        - Policies
+      summary: Get what a principal may really do, and what is left
+      description: 'Scope: `agents:read`, or yourself and your descendants.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EffectivePolicy'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/admissions:
+    get:
+      operationId: listAdmissions
+      tags:
+        - Policies
+      summary: List policy decisions, including refusals
+      description: 'Scope: `agents:read`.'
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/cursor'
+        - name: principal_id
+          in: query
+          schema:
+            type: string
+        - name: decision
+          in: query
+          schema:
+            $ref: '#/components/schemas/Decision'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Admission'
+                  next_cursor:
+                    type: string
+                    description: Send it as `cursor` for the next page. Empty on the last page.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/approvals:
+    get:
+      operationId: listApprovals
+      tags:
+        - Approvals
+      summary: List approvals
+      description: 'Scope: `approvals:read`.'
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/cursor'
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/ApprovalStatus'
+        - name: requested_by
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Approval'
+                  next_cursor:
+                    type: string
+                    description: Send it as `cursor` for the next page. Empty on the last page.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/approvals/{id}:
+    get:
+      operationId: getApproval
+      tags:
+        - Approvals
+      summary: Get an approval and its transfer
+      description: 'Scope: `approvals:read`.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Approval'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/approvals/{id}/approve:
+    post:
+      operationId: approveTransfer
+      tags:
+        - Approvals
+      summary: Approve a waiting transfer
+      description: 'Repeating the same decision is safe. A different decision after one was made gives `invalid_state`.
+        Scope: `approvals:decide`, from outside the requester''s delegation tree.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Reason'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Approval'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/approvals/{id}/reject:
+    post:
+      operationId: rejectTransfer
+      tags:
+        - Approvals
+      summary: Reject a waiting transfer
+      description: 'Repeating the same decision is safe. A different decision after one was made gives `invalid_state`.
+        Scope: `approvals:decide`, from outside the requester''s delegation tree.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Reason'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Approval'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '422':
+          $ref: '#/components/responses/Unprocessable'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/events:
+    get:
+      operationId: listEvents
+      tags:
+        - Audit
+      summary: List events
+      description: 'Scope: `audit:read`.'
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/cursor'
+        - name: type
+          in: query
+          description: An exact type, or a prefix such as `transfer.*`.
+          schema:
+            type: string
+        - name: subject_id
+          in: query
+          schema:
+            type: string
+        - name: actor_id
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Event'
+                  next_cursor:
+                    type: string
+                    description: Send it as `cursor` for the next page. Empty on the last page.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/audit/status:
+    get:
+      operationId: getAuditStatus
+      tags:
+        - Audit
+      summary: See how far the chain is sealed
+      description: 'Scope: `audit:read`.'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditStatus'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/audit/checkpoints:
+    get:
+      operationId: listCheckpoints
+      tags:
+        - Audit
+      summary: List checkpoints
+      description: 'Scope: `audit:read`.'
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/cursor'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Checkpoint'
+                  next_cursor:
+                    type: string
+                    description: Send it as `cursor` for the next page. Empty on the last page.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/audit/verify:
+    post:
+      operationId: verifyAudit
+      tags:
+        - Audit
+      summary: Verify balances and the audit chain
+      description: 'Always 200 when it could run: read `ok` and `findings`. The chain is tamper-evident. Without
+        an external anchor, somebody who can rewrite the whole database can also rewrite the chain. Scope: `audit:read`.'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                anchor:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/Checkpoint'
+                  description: Checkpoints you exported earlier.
+              additionalProperties: false
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditReport'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/webhooks:
+    post:
+      operationId: createWebhook
+      tags:
+        - Webhooks
+      summary: Register an endpoint
+      description: 'Scope: `webhooks:manage`.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateWebhook'
+      responses:
+        '201':
+          description: Created. This is the only response with `secret`.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookEndpoint'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+    get:
+      operationId: listWebhooks
+      tags:
+        - Webhooks
+      summary: List endpoints
+      description: 'Returns everything in one page. Scope: `webhooks:manage`.'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/WebhookEndpoint'
+                  next_cursor:
+                    type: string
+                    description: Send it as `cursor` for the next page. Empty on the last page.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/webhooks/{id}:
+    patch:
+      operationId: updateWebhook
+      tags:
+        - Webhooks
+      summary: Enable or disable an endpoint
+      description: 'Scope: `webhooks:manage`.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - enabled
+              properties:
+                enabled:
+                  type: boolean
+              additionalProperties: false
+              examples:
+                - enabled: false
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookEndpoint'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/webhooks/{id}/deliveries:
+    get:
+      operationId: listDeliveries
+      tags:
+        - Webhooks
+      summary: List deliveries
+      description: 'Scope: `webhooks:manage`.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/cursor'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/WebhookDelivery'
+                  next_cursor:
+                    type: string
+                    description: Send it as `cursor` for the next page. Empty on the last page.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/webhook-deliveries/{id}/redeliver:
+    post:
+      operationId: redeliver
+      tags:
+        - Webhooks
+      summary: Send a delivery again
+      description: 'Scope: `webhooks:manage`.'
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WebhookDelivery'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/operator/workspaces:
+    post:
+      operationId: createWorkspace
+      tags:
+        - Operator
+      summary: Create a workspace
+      security:
+        - operatorToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - name
+              properties:
+                name:
+                  type: string
+                metadata:
+                  $ref: '#/components/schemas/Metadata'
+              additionalProperties: false
+              examples:
+                - name: Acme
+      responses:
+        '201':
+          description: Created
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Workspace'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+    get:
+      operationId: listWorkspaces
+      tags:
+        - Operator
+      summary: List workspaces
+      security:
+        - operatorToken: []
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - $ref: '#/components/parameters/cursor'
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - data
+                  - next_cursor
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Workspace'
+                  next_cursor:
+                    type: string
+                    description: Send it as `cursor` for the next page. Empty on the last page.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /v2/operator/workspaces/{id}/usage:
+    get:
+      operationId: getUsage
+      tags:
+        - Operator
+      summary: Count what a workspace used
+      security:
+        - operatorToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: from
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          description: Not included. Must be after `from`.
+          required: true
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Usage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+  /mcp:
+    post:
+      operationId: mcp
+      tags:
+        - System
+      summary: Model Context Protocol endpoint for agents
+      description: 'Streamable HTTP, stateless. Point an MCP client at this URL with the same bearer key. Absent
+        when `LF_MCP_ENABLED=false`. Scope: each tool checks its own.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: A JSON-RPC 2.0 message.
+      responses:
+        '200':
+          description: Success
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema:
+                type: object
+        '202':
+          description: A notification was accepted
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Internal'
+webhooks:
+  event:
+    post:
+      operationId: receiveEvent
+      summary: An event sent to your endpoint
+      description: 'Verify `LedgerForge-Signature` before you trust the body: `t=<unix>,v1=<hex HMAC-SHA256 of "<t>.<body>">`
+        with the endpoint''s secret. Answer with any 2xx status. Failed deliveries are retried 12 times over about
+        24 hours.'
+      security: []
+      parameters:
+        - name: LedgerForge-Signature
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebhookEvent'
+      responses:
+        '200':
+          description: Received
+components:
+  securitySchemes:
+    apiKey:
+      type: http
+      scheme: bearer
+      description: A key such as `lfk_<id>_<secret>`. It must not be combined with the operator headers (403).
+    operatorToken:
+      type: http
+      scheme: bearer
+      description: The deployment's `LF_OPERATOR_TOKEN`.
+    operatorWorkspace:
+      type: apiKey
+      in: header
+      name: LedgerForge-Workspace
+      description: The workspace an operator works in.
+    operatorActAs:
+      type: apiKey
+      in: header
+      name: LedgerForge-Act-As
+      description: 'Base64url JSON `{"id","name","scopes"}`: act as this person, with these scopes, instead of as
+        the operator.'
+  parameters:
+    limit:
+      name: limit
+      in: query
+      description: Default 50. Values above 200 are treated as 200.
+      schema:
+        type: integer
+        minimum: 1
+    cursor:
+      name: cursor
+      in: query
+      description: '`next_cursor` of the previous page.'
+      schema:
+        type: string
+  headers:
+    RequestId:
+      description: Identifies this request in the server's log.
+      schema:
+        type: string
+  responses:
+    BadRequest:
+      description: Malformed input
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: invalid_request
+              message: 'amount: amounts must be strings of minor units, for example "1250"'
+              details:
+                field: amount
+              request_id: req_abc
+    Unauthenticated:
+      description: No valid credential
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: unauthenticated
+              message: 'send a valid API key as Authorization: Bearer <key>'
+              details: {}
+              request_id: req_abc
+    Forbidden:
+      description: A missing scope, or a policy refusal (`policy_*`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: policy_daily_limit_exceeded
+              message: this transfer would exceed the daily limit
+              details:
+                principal_id: prn_01jz3v8k2m0000000000000001
+                rule: daily_limit
+                asset: USD
+                limit: '200000'
+                used: '199000'
+                requested: '1250'
+                remaining: '1000'
+              request_id: req_abc
+    NotFound:
+      description: Not found in this workspace
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: not_found
+              message: transfer trf_x was not found
+              details: {}
+              request_id: req_abc
+    Conflict:
+      description: A conflict, or the wrong state for this action
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: reference_conflict
+              message: this reference was used for a different transfer
+              details: {}
+              request_id: req_abc
+    TooLarge:
+      description: The body is over 1 MiB
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: payload_too_large
+              message: the request body is larger than 1048576 bytes
+              details: {}
+              request_id: req_abc
+    Unprocessable:
+      description: Not enough funds, or over a limit of the hold or parent
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: insufficient_funds
+              message: the source account does not have enough available funds
+              details:
+                account_id: acc_01jz3v8k2m0000000000000001
+                available: '1000'
+                requested: '1250'
+                floor: '0'
+              request_id: req_abc
+    RateLimited:
+      description: Too many requests for this key
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: rate_limited
+              message: too many requests; wait and try again
+              details:
+                retry_after_seconds: 1
+              request_id: req_abc
+      headers:
+        Retry-After:
+          description: Seconds to wait.
+          schema:
+            type: integer
+    Internal:
+      description: An unexpected error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: internal
+              message: an internal error occurred
+              details: {}
+              request_id: req_abc
+    Unavailable:
+      description: Not ready
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: unavailable
+              message: the database is not reachable
+              details: {}
+              request_id: req_abc
+  schemas:
+    Amount:
+      type: string
+      description: 'An exact integer number of minor units, as a string: with scale 2, `"1250"` is 12.50. JSON numbers
+        are rejected. At most 36 digits.'
+      pattern: ^(0|-?[1-9][0-9]*)$
+      examples:
+        - '1250'
+    Metadata:
+      type: object
+      description: Your own keys and values. Numbers keep their exact value.
+      additionalProperties: true
+    Hash:
+      type: string
+      description: SHA-256 as 64 lowercase hex digits.
+      pattern: ^[0-9a-f]{64}$
+    Scope:
+      type: string
+      description: '`*` covers everything except `agents:manage` and `approvals:decide`, which must be granted by
+        name.'
+      enum:
+        - '*'
+        - ledger:read
+        - ledger:write
+        - transfers:read
+        - transfers:write
+        - agents:read
+        - agents:delegate
+        - agents:manage
+        - approvals:read
+        - approvals:decide
+        - audit:read
+        - webhooks:manage
+    ErrorCode:
+      type: string
+      description: A stable identifier. Branch on this, not on the message.
+      enum:
+        - invalid_request
+        - unauthenticated
+        - forbidden
+        - not_found
+        - conflict
+        - rate_limited
+        - payload_too_large
+        - internal
+        - unavailable
+        - insufficient_funds
+        - asset_mismatch
+        - account_not_open
+        - reference_conflict
+        - invalid_state
+        - capture_exceeds_hold
+        - reversal_exceeds_posted
+        - policy_denied
+        - policy_frozen
+        - policy_workspace_halted
+        - policy_asset_not_allowed
+        - policy_account_not_allowed
+        - policy_intent_required
+        - policy_max_transfer_exceeded
+        - policy_hourly_limit_exceeded
+        - policy_daily_limit_exceeded
+        - policy_lifetime_limit_exceeded
+        - policy_velocity_exceeded
+        - policy_approval_pending
+        - policy_self_approval
+        - policy_exceeds_parent
+        - scope_exceeds_parent
+    Error:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: object
+          required:
+            - code
+            - message
+            - details
+            - request_id
+          properties:
+            code:
+              $ref: '#/components/schemas/ErrorCode'
+            message:
+              type: string
+              description: An explanation for people.
+            details:
+              type: object
+              description: Facts about the refusal. Policy refusals have `principal_id` (whose rule), `rule`, `asset`,
+                `limit`, `used`, `requested` and `remaining`. Invalid input may have `field`; batches add `index`.
+              additionalProperties: true
+            request_id:
+              type: string
+              description: Also in the `X-Request-Id` header. Quote it when you ask for help.
+      examples:
+        - error:
+            code: policy_daily_limit_exceeded
+            message: this transfer would exceed the daily limit
+            details:
+              principal_id: prn_01jz3v8k2m0000000000000001
+              rule: daily_limit
+              asset: USD
+              limit: '200000'
+              used: '199000'
+              requested: '1250'
+              remaining: '1000'
+            request_id: req_abc
+    Me:
+      type: object
+      required:
+        - workspace_id
+        - operator
+        - principal
+        - effective_policy
+      properties:
+        workspace_id:
+          type: string
+        operator:
+          type: boolean
+        key_id:
+          type: string
+        principal:
+          description: Null for an operator who is not acting for a person.
+          anyOf:
+            - $ref: '#/components/schemas/Principal'
+            - type: 'null'
+        effective_policy:
+          anyOf:
+            - $ref: '#/components/schemas/EffectivePolicy'
+            - type: 'null'
+    Workspace:
+      type: object
+      required:
+        - id
+        - name
+        - metadata
+        - created_at
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        halted_at:
+          type: string
+          format: date-time
+        halted_by:
+          type: string
+        halt_reason:
+          type: string
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        created_at:
+          type: string
+          format: date-time
+      examples:
+        - id: wsp_01jz3v8k2m0000000000000001
+          name: Acme
+          metadata: {}
+          created_at: "2026-01-31T09:00:00Z"
+    Asset:
+      type: object
+      required:
+        - code
+        - scale
+        - created_at
+      properties:
+        code:
+          type: string
+        scale:
+          type: integer
+          description: Number of decimal places. It never changes.
+          minimum: 0
+          maximum: 18
+        created_at:
+          type: string
+          format: date-time
+      examples:
+        - code: USD
+          scale: 2
+          created_at: "2026-01-31T09:00:00Z"
+    Ledger:
+      type: object
+      required:
+        - id
+        - name
+        - description
+        - metadata
+        - created_at
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        created_at:
+          type: string
+          format: date-time
+    AccountKind:
+      type: string
+      enum:
+        - asset
+        - liability
+        - equity
+        - revenue
+        - expense
+    AccountStatus:
+      type: string
+      enum:
+        - open
+        - frozen
+        - closed
+    Balances:
+      type: object
+      description: '`balance = posted_credits - posted_debits`; `available = balance - held_debits`.'
+      required:
+        - posted_debits
+        - posted_credits
+        - held_debits
+        - held_credits
+        - balance
+        - available
+      properties:
+        posted_debits:
+          $ref: '#/components/schemas/Amount'
+        posted_credits:
+          $ref: '#/components/schemas/Amount'
+        held_debits:
+          $ref: '#/components/schemas/Amount'
+        held_credits:
+          $ref: '#/components/schemas/Amount'
+        balance:
+          $ref: '#/components/schemas/Amount'
+        available:
+          $ref: '#/components/schemas/Amount'
+      examples:
+        - posted_debits: '0'
+          posted_credits: '500000'
+          held_debits: '1250'
+          held_credits: '0'
+          balance: '500000'
+          available: '498750'
+    Account:
+      type: object
+      required:
+        - id
+        - ledger_id
+        - asset
+        - name
+        - kind
+        - status
+        - floor
+        - balances
+        - version
+        - metadata
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        ledger_id:
+          type: string
+        asset:
+          type: string
+        name:
+          type: string
+        code:
+          type: string
+        kind:
+          $ref: '#/components/schemas/AccountKind'
+        status:
+          $ref: '#/components/schemas/AccountStatus'
+        floor:
+          description: The lowest `available` that a debit may leave. Null means unbounded.
+          anyOf:
+            - $ref: '#/components/schemas/Amount'
+            - type: 'null'
+        balances:
+          $ref: '#/components/schemas/Balances'
+        version:
+          type: integer
+          description: Increases by one with every change.
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      examples:
+        - id: acc_01jz3v8k2m0000000000000001
+          ledger_id: led_01jz3v8k2m0000000000000001
+          asset: USD
+          name: Operating cash
+          code: cash
+          kind: liability
+          status: open
+          floor: '0'
+          balances:
+            posted_debits: '0'
+            posted_credits: '500000'
+            held_debits: '1250'
+            held_credits: '0'
+            balance: '500000'
+            available: '498750'
+          version: 3
+          metadata: {}
+          created_at: "2026-01-31T09:00:00Z"
+          updated_at: "2026-01-31T09:00:00Z"
+    Entry:
+      type: object
+      required:
+        - id
+        - transfer_id
+        - leg_no
+        - account_id
+        - bucket
+        - side
+        - amount
+        - effective_at
+        - created_at
+      properties:
+        id:
+          type: integer
+        transfer_id:
+          type: string
+        leg_no:
+          type: integer
+        account_id:
+          type: string
+        bucket:
+          type: string
+          enum:
+            - posted
+            - held
+        side:
+          type: string
+          enum:
+            - debit
+            - credit
+        amount:
+          $ref: '#/components/schemas/Amount'
+          description: Negative when held funds are captured or released.
+        effective_at:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+    TransferStatus:
+      type: string
+      enum:
+        - scheduled
+        - awaiting_approval
+        - held
+        - posted
+        - released
+        - rejected
+        - expired
+        - failed
+    TransferMode:
+      type: string
+      description: '`post` moves money now; `hold` reserves it until it is captured or released.'
+      enum:
+        - post
+        - hold
+    Leg:
+      type: object
+      required:
+        - source
+        - destination
+        - asset
+        - amount
+        - captured
+        - released
+        - reversed
+      properties:
+        source:
+          type: string
+        destination:
+          type: string
+        asset:
+          type: string
+        amount:
+          $ref: '#/components/schemas/Amount'
+        captured:
+          $ref: '#/components/schemas/Amount'
+          description: What really moved.
+        released:
+          $ref: '#/components/schemas/Amount'
+        reversed:
+          $ref: '#/components/schemas/Amount'
+    Intent:
+      type: object
+      description: Why the money is moved. **Stated by the agent, not verified.**
+      properties:
+        rationale:
+          type: string
+        task_id:
+          type: string
+        trace_id:
+          type: string
+      additionalProperties: false
+    Transfer:
+      type: object
+      required:
+        - id
+        - reference
+        - kind
+        - mode
+        - status
+        - description
+        - legs
+        - initiated_by
+        - effective_at
+        - metadata
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+        reference:
+          type: string
+        kind:
+          type: string
+          enum:
+            - transfer
+            - reversal
+        mode:
+          $ref: '#/components/schemas/TransferMode'
+        status:
+          $ref: '#/components/schemas/TransferStatus'
+        reverses_id:
+          type: string
+        description:
+          type: string
+        legs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Leg'
+        initiated_by:
+          type: string
+        admission_id:
+          type: string
+        approval_id:
+          type: string
+        intent:
+          $ref: '#/components/schemas/Intent'
+        intent_hash:
+          type: string
+        failure_code:
+          type: string
+        effective_at:
+          type: string
+          format: date-time
+        execute_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        settled_at:
+          type: string
+          format: date-time
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      examples:
+        - id: trf_01jz3v8k2m0000000000000001
+          reference: invoice-4417
+          kind: transfer
+          mode: post
+          status: posted
+          description: Invoice 4417
+          legs:
+            - source: acc_01jz3v8k2m0000000000000001
+              destination: acc_01jz3v8k2m0000000000000002
+              asset: USD
+              amount: '1250'
+              captured: '1250'
+              released: '0'
+              reversed: '0'
+          initiated_by: prn_01jz3v8k2m0000000000000001
+          admission_id: adm_01jz3v8k2m0000000000000001
+          intent:
+            rationale: Invoice 4417 is due today
+          effective_at: "2026-01-31T09:00:00Z"
+          settled_at: "2026-01-31T09:00:00Z"
+          metadata: {}
+          created_at: "2026-01-31T09:00:00Z"
+          updated_at: "2026-01-31T09:00:00Z"
+    PrincipalKind:
+      type: string
+      enum:
+        - agent
+        - service
+        - human
+    Principal:
+      type: object
+      required:
+        - id
+        - kind
+        - name
+        - root_id
+        - depth
+        - scopes
+        - status
+        - metadata
+        - created_at
+      properties:
+        id:
+          type: string
+        kind:
+          $ref: '#/components/schemas/PrincipalKind'
+        name:
+          type: string
+        external_id:
+          type: string
+        parent_id:
+          type: string
+        root_id:
+          type: string
+        depth:
+          type: integer
+        scopes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Scope'
+        status:
+          type: string
+          enum:
+            - active
+            - frozen
+            - revoked
+        frozen_by:
+          type: string
+        frozen_reason:
+          type: string
+        frozen_at:
+          type: string
+          format: date-time
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+        created_at:
+          type: string
+          format: date-time
+      examples:
+        - id: prn_01jz3v8k2m0000000000000001
+          kind: agent
+          name: Purchasing agent
+          root_id: prn_01jz3v8k2m0000000000000001
+          depth: 0
+          scopes:
+            - ledger:read
+            - transfers:read
+            - transfers:write
+          status: active
+          metadata: {}
+          created_at: "2026-01-31T09:00:00Z"
+    APIKey:
+      type: object
+      required:
+        - id
+        - principal_id
+        - name
+        - hint
+        - created_at
+      properties:
+        id:
+          type: string
+        principal_id:
+          type: string
+        name:
+          type: string
+        hint:
+          type: string
+        secret:
+          type: string
+          description: Only in the response that creates the key.
+        expires_at:
+          type: string
+          format: date-time
+        revoked_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+    Rule:
+      type: object
+      description: Limits for one asset. A missing limit is unlimited; zero is a real limit.
+      required:
+        - asset
+      properties:
+        asset:
+          type: string
+        max_transfer:
+          $ref: '#/components/schemas/Amount'
+        hourly_limit:
+          $ref: '#/components/schemas/Amount'
+        daily_limit:
+          $ref: '#/components/schemas/Amount'
+        lifetime_limit:
+          $ref: '#/components/schemas/Amount'
+        max_transfers_per_hour:
+          type: integer
+        max_transfers_per_day:
+          type: integer
+        approval_above:
+          $ref: '#/components/schemas/Amount'
+          description: A strictly larger total waits for independent approval.
+        approval_ttl_seconds:
+          type: integer
+          description: Default 86400, at most 30 days.
+      additionalProperties: false
+    PolicyDocument:
+      type: object
+      description: An allowlist. A leg passes if its account or its ledger is listed; empty lists do not restrict.
+      required:
+        - rules
+      properties:
+        deny_all:
+          type: boolean
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rule'
+          description: An asset without a rule is denied.
+        source_accounts:
+          type: array
+          items:
+            type: string
+        destination_accounts:
+          type: array
+          items:
+            type: string
+        source_ledgers:
+          type: array
+          items:
+            type: string
+        destination_ledgers:
+          type: array
+          items:
+            type: string
+        require_intent:
+          type: boolean
+          description: Refuse transfers that state no rationale.
+      additionalProperties: false
+      examples:
+        - rules:
+            - asset: USD
+              max_transfer: '50000'
+              daily_limit: '200000'
+              approval_above: '10000'
+          destination_ledgers:
+            - led_01jz3v8k2m0000000000000001
+          require_intent: true
+    Policy:
+      type: object
+      required:
+        - principal_id
+        - version
+        - document
+        - updated_by
+        - updated_at
+      properties:
+        principal_id:
+          type: string
+        version:
+          type: integer
+        document:
+          $ref: '#/components/schemas/PolicyDocument'
+        updated_by:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+    BudgetWindow:
+      type: object
+      required:
+        - principal_id
+        - asset
+        - window
+        - used
+        - transfers_used
+      properties:
+        principal_id:
+          type: string
+        asset:
+          type: string
+        window:
+          type: string
+          enum:
+            - hour
+            - day
+            - lifetime
+        limit:
+          $ref: '#/components/schemas/Amount'
+        used:
+          $ref: '#/components/schemas/Amount'
+        remaining:
+          $ref: '#/components/schemas/Amount'
+        transfer_limit:
+          type: integer
+        transfers_used:
+          type: integer
+        resets_at:
+          type: string
+          format: date-time
+    EffectivePolicy:
+      type: object
+      description: The intersection of the policies on the path to the root.
+      required:
+        - principal_id
+        - unrestricted
+        - document
+        - inherited_from
+        - frozen
+        - budgets
+      properties:
+        principal_id:
+          type: string
+        unrestricted:
+          type: boolean
+        document:
+          $ref: '#/components/schemas/PolicyDocument'
+        inherited_from:
+          type: array
+          items:
+            type: string
+        frozen:
+          type: boolean
+        frozen_at_principal:
+          type: string
+          description: 'The frozen principal: this one or an ancestor.'
+        budgets:
+          type: array
+          items:
+            $ref: '#/components/schemas/BudgetWindow'
+      examples:
+        - principal_id: prn_01jz3v8k2m0000000000000001
+          unrestricted: false
+          document:
+            rules:
+              - asset: USD
+                max_transfer: '50000'
+                daily_limit: '200000'
+                approval_above: '10000'
+            destination_ledgers:
+              - led_01jz3v8k2m0000000000000001
+            require_intent: true
+          inherited_from: []
+          frozen: false
+          budgets:
+            - principal_id: prn_01jz3v8k2m0000000000000001
+              asset: USD
+              window: day
+              limit: '200000'
+              used: '1250'
+              remaining: '198750'
+              transfers_used: 1
+              resets_at: "2026-02-01T00:00:00Z"
+    Decision:
+      type: string
+      enum:
+        - allowed
+        - approval_required
+        - denied
+    PolicyOutcome:
+      type: object
+      required:
+        - decision
+      properties:
+        decision:
+          $ref: '#/components/schemas/Decision'
+        code:
+          $ref: '#/components/schemas/ErrorCode'
+        message:
+          type: string
+        details:
+          type: object
+          additionalProperties: true
+    Admission:
+      type: object
+      description: One policy decision, including refusals.
+      required:
+        - id
+        - principal_id
+        - reference
+        - decision
+        - policy_version
+        - created_at
+      properties:
+        id:
+          type: string
+        principal_id:
+          type: string
+        transfer_id:
+          type: string
+        reference:
+          type: string
+        decision:
+          $ref: '#/components/schemas/Decision'
+        code:
+          $ref: '#/components/schemas/ErrorCode'
+        details:
+          type: object
+          additionalProperties: true
+        policy_version:
+          type: integer
+        approval_id:
+          type: string
+        approval_until:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+    ApprovalStatus:
+      type: string
+      enum:
+        - pending
+        - approved
+        - rejected
+        - expired
+        - canceled
+    Approval:
+      type: object
+      required:
+        - id
+        - transfer_id
+        - admission_id
+        - requested_by
+        - status
+        - trigger
+        - created_at
+      properties:
+        id:
+          type: string
+        transfer_id:
+          type: string
+        admission_id:
+          type: string
+        requested_by:
+          type: string
+        status:
+          $ref: '#/components/schemas/ApprovalStatus'
+        trigger:
+          type: object
+          additionalProperties: true
+        expires_at:
+          type: string
+          format: date-time
+        decided_by:
+          type: string
+        decided_at:
+          type: string
+          format: date-time
+        decision_reason:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        transfer:
+          $ref: '#/components/schemas/Transfer'
+      examples:
+        - id: apr_01jz3v8k2m0000000000000001
+          transfer_id: trf_01jz3v8k2m0000000000000001
+          admission_id: adm_01jz3v8k2m0000000000000001
+          requested_by: prn_01jz3v8k2m0000000000000001
+          status: pending
+          trigger:
+            rule: approval_above
+            asset: USD
+            limit: '1000'
+            requested: '1250'
+          expires_at: "2026-02-01T09:00:00Z"
+          created_at: "2026-01-31T09:00:00Z"
+          transfer:
+            id: trf_01jz3v8k2m0000000000000001
+            reference: invoice-4417
+            kind: transfer
+            mode: post
+            status: awaiting_approval
+            description: Invoice 4417
+            legs:
+              - source: acc_01jz3v8k2m0000000000000001
+                destination: acc_01jz3v8k2m0000000000000002
+                asset: USD
+                amount: '1250'
+                captured: '0'
+                released: '0'
+                reversed: '0'
+            initiated_by: prn_01jz3v8k2m0000000000000001
+            admission_id: adm_01jz3v8k2m0000000000000001
+            intent:
+              rationale: Invoice 4417 is due today
+            effective_at: "2026-01-31T09:00:00Z"
+            metadata: {}
+            created_at: "2026-01-31T09:00:00Z"
+            updated_at: "2026-01-31T09:00:00Z"
+            approval_id: apr_01jz3v8k2m0000000000000001
+    AccountEffect:
+      type: object
+      required:
+        - account_id
+        - asset
+        - before
+        - after
+      properties:
+        account_id:
+          type: string
+        asset:
+          type: string
+        before:
+          $ref: '#/components/schemas/Balances'
+        after:
+          $ref: '#/components/schemas/Balances'
+    Preview:
+      type: object
+      description: What a transfer would do now. It reserves nothing and promises nothing.
+      required:
+        - would_succeed
+        - policy
+        - effects
+      properties:
+        would_succeed:
+          type: boolean
+        status:
+          $ref: '#/components/schemas/TransferStatus'
+        error:
+          type: object
+          required:
+            - code
+            - message
+          properties:
+            code:
+              $ref: '#/components/schemas/ErrorCode'
+            message:
+              type: string
+            details:
+              type: object
+              additionalProperties: true
+        policy:
+          $ref: '#/components/schemas/PolicyOutcome'
+        effects:
+          type:
+            - array
+            - 'null'
+          items:
+            $ref: '#/components/schemas/AccountEffect'
+    Event:
+      type: object
+      required:
+        - id
+        - type
+        - subject_type
+        - subject_id
+        - actor_id
+        - payload
+        - occurred_at
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+          examples:
+            - transfer.posted
+        subject_type:
+          type: string
+        subject_id:
+          type: string
+        actor_id:
+          type: string
+        payload:
+          description: The resulting resource.
+        occurred_at:
+          type: string
+          format: date-time
+        seq:
+          type: integer
+          description: Position in the chain. Missing until the event is sealed.
+        prev_hash:
+          $ref: '#/components/schemas/Hash'
+        hash:
+          $ref: '#/components/schemas/Hash'
+    Checkpoint:
+      type: object
+      description: Covers a range of the audit chain. Keep copies outside LedgerForge to use as an anchor.
+      required:
+        - workspace_id
+        - from_seq
+        - to_seq
+        - merkle_root
+        - head_hash
+        - created_at
+      properties:
+        workspace_id:
+          type: string
+        from_seq:
+          type: integer
+        to_seq:
+          type: integer
+        merkle_root:
+          $ref: '#/components/schemas/Hash'
+        head_hash:
+          $ref: '#/components/schemas/Hash'
+        key_id:
+          type: string
+        signature:
+          type: string
+          description: Base64 Ed25519 signature.
+        created_at:
+          type: string
+          format: date-time
+      additionalProperties: false
+    Receipt:
+      type: object
+      description: Proves offline that a checkpoint covers an event.
+      required:
+        - version
+        - workspace_id
+        - event
+        - event_payload
+        - proof
+        - checkpoint
+      properties:
+        version:
+          type: string
+          const: ledgerforge.receipt.v1
+        workspace_id:
+          type: string
+        event:
+          $ref: '#/components/schemas/Event'
+        event_payload:
+          type: string
+          description: The exact payload bytes that were hashed. Hash this string, not `event.payload`, which JSON
+            tools may reformat.
+        proof:
+          type: array
+          items:
+            type: object
+            required:
+              - side
+              - hash
+            properties:
+              side:
+                type: string
+                description: Where the sibling sits.
+                enum:
+                  - left
+                  - right
+              hash:
+                $ref: '#/components/schemas/Hash'
+        checkpoint:
+          $ref: '#/components/schemas/Checkpoint'
+      examples:
+        - version: ledgerforge.receipt.v1
+          workspace_id: wsp_01jz3v8k2m0000000000000001
+          event:
+            id: evt_01jz3v8k2m0000000000000001
+            type: transfer.posted
+            subject_type: transfer
+            subject_id: trf_01jz3v8k2m0000000000000001
+            actor_id: prn_01jz3v8k2m0000000000000001
+            payload:
+              id: trf_01jz3v8k2m0000000000000001
+            occurred_at: "2026-01-31T09:00:00.120004Z"
+            seq: 1
+            prev_hash: '0000000000000000000000000000000000000000000000000000000000000000'
+            hash: a89d6053973b263acc6584472301a29fc6b248985bead473403b2197f2093292
+          event_payload: '{"id":"trf_01jz3v8k2m0000000000000001"}'
+          proof: []
+          checkpoint:
+            workspace_id: wsp_01jz3v8k2m0000000000000001
+            from_seq: 1
+            to_seq: 1
+            merkle_root: e04f516e61cff2874a1085c1e060443efaf7dbbaeb1e84b97dffc060265294af
+            head_hash: a89d6053973b263acc6584472301a29fc6b248985bead473403b2197f2093292
+            created_at: "2026-01-31T09:00:00Z"
+    AuditStatus:
+      type: object
+      required:
+        - sealed_seq
+        - head_hash
+        - unsealed
+      properties:
+        sealed_seq:
+          type: integer
+        head_hash:
+          type: string
+        unsealed:
+          type: integer
+        oldest_unsealed:
+          type: string
+          format: date-time
+        last_checkpoint:
+          $ref: '#/components/schemas/Checkpoint'
+        signing_key_id:
+          type: string
+        public_key:
+          type: string
+          description: Base64 Ed25519. Get it once over a channel you trust and keep it.
+    Finding:
+      type: object
+      required:
+        - kind
+        - subject
+        - message
+      properties:
+        kind:
+          type: string
+        subject:
+          type: string
+        expected:
+          type: string
+        actual:
+          type: string
+        message:
+          type: string
+    AuditReport:
+      type: object
+      required:
+        - ok
+        - accounts_checked
+        - entries_replayed
+        - transfers_checked
+        - events_checked
+        - checkpoints_checked
+        - pending
+        - anchored
+        - findings
+        - checked_at
+      properties:
+        ok:
+          type: boolean
+        accounts_checked:
+          type: integer
+        entries_replayed:
+          type: integer
+        transfers_checked:
+          type: integer
+        events_checked:
+          type: integer
+        checkpoints_checked:
+          type: integer
+        pending:
+          type: integer
+          description: Events that are not sealed yet. This is not a finding.
+        anchored:
+          type: boolean
+        findings:
+          type: array
+          items:
+            $ref: '#/components/schemas/Finding'
+        checked_at:
+          type: string
+          format: date-time
+    WebhookEndpoint:
+      type: object
+      required:
+        - id
+        - url
+        - event_types
+        - enabled
+        - created_at
+      properties:
+        id:
+          type: string
+        url:
+          type: string
+        secret:
+          type: string
+          description: Starts with `whsec_`. Only in the response that creates the endpoint.
+        event_types:
+          type: array
+          items:
+            type: string
+        enabled:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+    WebhookDelivery:
+      type: object
+      required:
+        - id
+        - endpoint_id
+        - event_id
+        - status
+        - attempts
+        - next_attempt_at
+        - created_at
+      properties:
+        id:
+          type: string
+        endpoint_id:
+          type: string
+        event_id:
+          type: string
+        status:
+          type: string
+          enum:
+            - pending
+            - delivered
+            - failed
+        attempts:
+          type: integer
+        next_attempt_at:
+          type: string
+          format: date-time
+        response_status:
+          type: integer
+        last_error:
+          type: string
+        delivered_at:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+    WebhookEvent:
+      type: object
+      required:
+        - id
+        - type
+        - subject_id
+        - actor_id
+        - occurred_at
+        - data
+      properties:
+        id:
+          type: string
+          description: 'Deduplicate on this: a delivery can arrive twice.'
+        type:
+          type: string
+        subject_id:
+          type: string
+        actor_id:
+          type: string
+        occurred_at:
+          type: string
+          format: date-time
+        data:
+          description: The event payload.
+    Usage:
+      type: object
+      description: Counts for `from <= created_at < to`.
+      required:
+        - workspace_id
+        - from
+        - to
+        - transfers
+        - active_agents
+        - accounts
+        - policy_denials
+        - approvals_asked
+      properties:
+        workspace_id:
+          type: string
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        transfers:
+          type: integer
+        active_agents:
+          type: integer
+        accounts:
+          type: integer
+        policy_denials:
+          type: integer
+        approvals_asked:
+          type: integer
+    CreateLedger:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+      additionalProperties: false
+      examples:
+        - name: Operations
+    CreateAccount:
+      type: object
+      required:
+        - ledger_id
+        - asset
+        - name
+      properties:
+        ledger_id:
+          type: string
+        asset:
+          type: string
+        name:
+          type: string
+        code:
+          type: string
+          description: Optional short name. Use it as `@code` in place of the ID.
+        kind:
+          $ref: '#/components/schemas/AccountKind'
+          description: Default `liability`.
+        floor:
+          $ref: '#/components/schemas/Amount'
+          description: Default "0".
+        unbounded:
+          type: boolean
+          description: Removes the floor. Do not send it together with `floor`.
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+      additionalProperties: false
+      examples:
+        - ledger_id: led_01jz3v8k2m0000000000000001
+          asset: USD
+          name: Operating cash
+          code: cash
+    UpdateAccount:
+      type: object
+      description: Only the fields that are present change.
+      properties:
+        name:
+          type: string
+        status:
+          $ref: '#/components/schemas/AccountStatus'
+        floor:
+          $ref: '#/components/schemas/Amount'
+        unbounded:
+          type: boolean
+        metadata:
+          type: object
+          description: Merged. A null value deletes its key.
+          additionalProperties: true
+      additionalProperties: false
+      examples:
+        - status: frozen
+    LegInput:
+      type: object
+      required:
+        - source
+        - destination
+        - asset
+        - amount
+      properties:
+        source:
+          type: string
+          description: Account ID, or `@` followed by its code.
+        destination:
+          type: string
+          description: Account ID, or `@` followed by its code.
+        asset:
+          type: string
+        amount:
+          $ref: '#/components/schemas/Amount'
+          description: Greater than zero.
+      additionalProperties: false
+    CreateTransfer:
+      type: object
+      required:
+        - reference
+      properties:
+        reference:
+          type: string
+          description: Your unique name for this transfer, and its idempotency key.
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+        mode:
+          $ref: '#/components/schemas/TransferMode'
+          description: Default `post`.
+        legs:
+          type: array
+          items:
+            $ref: '#/components/schemas/LegInput'
+          description: Several movements that succeed or fail together. Use either this or `source`, `destination`,
+            `asset` and `amount`.
+        source:
+          type: string
+          description: Account ID, or `@` followed by its code.
+        destination:
+          type: string
+          description: Account ID, or `@` followed by its code.
+        asset:
+          type: string
+        amount:
+          $ref: '#/components/schemas/Amount'
+          description: Greater than zero.
+        effective_at:
+          type: string
+          format: date-time
+        execute_at:
+          type: string
+          description: Run later. Nothing is reserved until then.
+          format: date-time
+        expires_at:
+          type: string
+          description: Release a hold automatically at this time.
+          format: date-time
+        intent:
+          $ref: '#/components/schemas/Intent'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+      additionalProperties: false
+      examples:
+        - reference: invoice-4417
+          source: '@cash'
+          destination: acc_01jz3v8k2m0000000000000002
+          asset: USD
+          amount: '1250'
+          description: Invoice 4417
+          intent:
+            rationale: Invoice 4417 is due today
+    LegAmount:
+      type: object
+      required:
+        - leg
+        - amount
+      properties:
+        leg:
+          type: integer
+          description: Position in `legs`, from 0.
+          minimum: 0
+        amount:
+          $ref: '#/components/schemas/Amount'
+      additionalProperties: false
+    CaptureTransfer:
+      type: object
+      properties:
+        legs:
+          type: array
+          items:
+            $ref: '#/components/schemas/LegAmount'
+          description: Leave out to capture everything that is held.
+        keep_open:
+          type: boolean
+          description: Keep the rest reserved instead of releasing it.
+      additionalProperties: false
+      examples:
+        - legs:
+            - leg: 0
+              amount: '1000'
+          keep_open: false
+    ReverseTransfer:
+      type: object
+      required:
+        - reference
+      properties:
+        reference:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+        legs:
+          type: array
+          items:
+            $ref: '#/components/schemas/LegAmount'
+          description: Leave out to reverse everything not reversed yet.
+        intent:
+          $ref: '#/components/schemas/Intent'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+      additionalProperties: false
+      examples:
+        - reference: refund-4417
+          intent:
+            rationale: Goods were returned
+    CreatePrincipal:
+      type: object
+      required:
+        - name
+      properties:
+        kind:
+          $ref: '#/components/schemas/PrincipalKind'
+          description: Default `agent`.
+        name:
+          type: string
+        external_id:
+          type: string
+        parent_id:
+          type: string
+          description: The principal that delegates to it.
+        scopes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Scope'
+          description: A subset of the parent's scopes.
+        policy:
+          $ref: '#/components/schemas/PolicyDocument'
+        metadata:
+          $ref: '#/components/schemas/Metadata'
+      additionalProperties: false
+      examples:
+        - name: Purchasing agent
+          scopes:
+            - ledger:read
+            - transfers:read
+            - transfers:write
+          policy:
+            rules:
+              - asset: USD
+                max_transfer: '50000'
+                daily_limit: '200000'
+                approval_above: '10000'
+            destination_ledgers:
+              - led_01jz3v8k2m0000000000000001
+            require_intent: true
+    CreateKey:
+      type: object
+      properties:
+        name:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+      additionalProperties: false
+      examples:
+        - name: production
+    CreateWebhook:
+      type: object
+      required:
+        - url
+      properties:
+        url:
+          type: string
+          format: uri
+        event_types:
+          type: array
+          items:
+            type: string
+          description: Exact event types. Empty means all.
+      additionalProperties: false
+      examples:
+        - url: https://example.com/ledgerforge
+          event_types:
+            - transfer.posted
+    Reason:
+      type: object
+      properties:
+        reason:
+          type: string
+      additionalProperties: false
+      examples:
+        - reason: Checked against the invoice
