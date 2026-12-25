@@ -233,7 +233,7 @@ var tools = []tool{
 		}),
 
 	define(mcp.Tool{Name: "preview_transfer", Annotations: readOnly("Preview a payment"),
-		Description: "Check what a payment would do, without paying or reserving anything: whether it would succeed, the policy decision, and balances before and after. " +
+		Description: "Check what a payment would do, without paying or reserving anything: whether it would succeed, the policy decision, and, if you have the ledger:read scope, balances before and after. " +
 			"Use it before create_transfer. amount is minor units as a string; 1250 is 12.50 USD. " +
 			"If policy.decision is approval_required, the payment would wait for a person."}, true, amounts, preview),
 	define(mcp.Tool{Name: "create_transfer", Annotations: writing("Make a payment"),

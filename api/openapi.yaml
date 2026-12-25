@@ -999,7 +999,7 @@ paths:
       tags:
         - Transfers
       summary: Check a transfer without making it
-      description: 'Scope: `transfers:write`.'
+      description: 'Scope: `transfers:write`. `effects` needs `ledger:read` as well.'
       requestBody:
         required: true
         content:
@@ -1203,7 +1203,8 @@ paths:
         - Transfers
       summary: Return money from a posted transfer
       description: 'Creates a new transfer in the opposite direction, subject to your policy. The `reference` makes
-        it safe to retry. Scope: `transfers:write`.'
+        it safe to retry. Scope: `transfers:write`. An agent may reverse only
+        transfers started by itself or its descendants.'
       parameters:
         - name: id
           in: path
@@ -1299,7 +1300,7 @@ paths:
       tags:
         - Transfers
       summary: Check a reversal without making it
-      description: 'Scope: `transfers:write`.'
+      description: 'Scope: `transfers:write`. `effects` needs `ledger:read` as well. An agent may preview only reversals of its own or its descendants'' transfers.'
       parameters:
         - name: id
           in: path
@@ -4000,6 +4001,7 @@ components:
         policy:
           $ref: '#/components/schemas/PolicyOutcome'
         effects:
+          description: Balances before and after. Empty when policy refuses, and for a caller without `ledger:read`.
           type:
             - array
             - 'null'

@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -216,4 +217,166 @@ func TestDecisionUnderContentionIsUnavailable(t *testing.T) {
 		t.Errorf("status %d, want 503", d.Status)
 	}
 	wantStatus(t, e.get(waiting.ID), domain.StatusAwaitingApproval)
+}
+
+func TestPreviewRevealsOnlyWhatTheCallerMayRead(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	engine := policy.New(e.db)
+	svc := ledger.New(e.db, engine)
+	engine.UseSettler(svc)
+	src, dst := e.funded(777), e.account("0")
+	agent := func(scopes ...string) domain.Actor {
+		return storetest.Actor(t, e.db, e.ws, domain.PrincipalAgent, nil, scopes...)
+	}
+	limit := func(a domain.Actor, max string) {
+		e.exec(`INSERT INTO lf.policies (principal_id, workspace_id, version, document, updated_by)
+			VALUES ($1, $2, 1, jsonb_build_object('rules', jsonb_build_array(jsonb_build_object('asset', 'USD', 'max_amount', $3::text))), 'x')`, a.Principal.ID, e.ws, max)
+	}
+	noPolicy, writer, reader := agent(domain.ScopeTransfersWrite, domain.ScopeLedgerRead), agent(domain.ScopeTransfersWrite), agent(domain.ScopeTransfersWrite, domain.ScopeLedgerRead)
+	limit(writer, "5000")
+	limit(reader, "5000")
+	preview := func(a domain.Actor, amount int64) domain.Preview {
+		t.Helper()
+		p, err := svc.PreviewTransfer(e.ctx, a, transfer(src, dst, amount))
+		must(t, err)
+		return p
+	}
+
+	if p := preview(noPolicy, 1); p.WouldSucceed || p.Policy.Decision != domain.DecisionDenied || p.Effects == nil || len(p.Effects) != 0 {
+		t.Errorf("refused by policy: %s", asJSON(t, p))
+	}
+	if p := preview(writer, 1); !p.WouldSucceed || p.Status != domain.StatusPosted || len(p.Effects) != 0 {
+		t.Errorf("without ledger:read: %s", asJSON(t, p))
+	}
+	if p := preview(writer, 1000); p.Error == nil || p.Error.Code != domain.CodeInsufficientFunds || strings.Contains(p.Error.Message, "7.77") ||
+		p.Error.Details["available"] != nil || p.Error.Details["floor"] != nil {
+		t.Errorf("the error reveals a balance: %s", asJSON(t, p))
+	}
+	if p := preview(reader, 1); !p.WouldSucceed || len(p.Effects) != 2 || p.Effects[0].Before == p.Effects[0].After {
+		t.Errorf("with ledger:read: %s", asJSON(t, p))
+	}
+	if p := preview(reader, 1000); p.Error == nil || p.Error.Details["available"] != "777" || len(p.Effects) != 2 {
+		t.Errorf("a reader should learn what is available: %s", asJSON(t, p))
+	}
+
+	// A stranger gets the same refusal whatever the state of the original.
+	held, _, err := svc.CreateTransfer(e.ctx, e.actor, hold(src, dst, 50))
+	must(t, err)
+	posted, _, err := svc.CreateTransfer(e.ctx, e.actor, transfer(src, dst, 123))
+	must(t, err)
+	for _, id := range []string{held.ID, posted.ID} {
+		req := domain.ReverseTransfer{Reference: "r-" + id, Legs: []domain.LegAmount{leg(0, 5000)}}
+		p, err := svc.PreviewReversal(e.ctx, writer, id, req)
+		must(t, err)
+		if p.WouldSucceed || p.Error == nil || p.Error.Code != domain.CodePolicyDenied || p.Policy.Decision != domain.DecisionDenied || len(p.Effects) != 0 {
+			t.Errorf("preview of a stranger's reversal: %s", asJSON(t, p))
+		}
+		_, _, err = svc.ReverseTransfer(e.ctx, writer, id, req)
+		wantCode(t, err, domain.CodePolicyDenied)
+	}
+	own, _, err := svc.CreateTransfer(e.ctx, reader, transfer(src, dst, 10))
+	must(t, err)
+	p, err := svc.PreviewReversal(e.ctx, reader, own.ID, domain.ReverseTransfer{Reference: "own"})
+	must(t, err)
+	if !p.WouldSucceed || len(p.Effects) != 2 {
+		t.Errorf("reversing one's own transfer: %s", asJSON(t, p))
+	}
+}
+
+func TestPolicyChangeRetriesScheduledTransfers(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	engine := policy.New(e.db)
+	svc := ledger.New(e.db, engine)
+	engine.UseSettler(svc)
+	req := transfer(e.funded(10), e.account("0"), 1)
+	req.ExecuteAt = in(time.Minute)
+	tr := e.create(req)
+	e.elapse()
+	agent := storetest.Actor(t, e.db, e.ws, domain.PrincipalAgent, nil, domain.ScopeTransfersWrite)
+	admin := storetest.Actor(t, e.db, e.ws, domain.PrincipalHuman, nil, domain.ScopeAll, domain.ScopeAgentsManage)
+	for name, change := range map[string]func() error{
+		"set": func() error {
+			_, err := engine.PutPolicy(e.ctx, admin, agent.Principal.ID, domain.PolicyDocument{DenyAll: true})
+			return err
+		},
+		"delete": func() error { return engine.DeletePolicy(e.ctx, admin, agent.Principal.ID) },
+	} {
+		if name == "delete" {
+			e.exec(`INSERT INTO lf.policies (principal_id, workspace_id, version, document, updated_by) VALUES ($1, $2, 1, '{"rules":[]}', 'x') ON CONFLICT DO NOTHING`, agent.Principal.ID, e.ws)
+		}
+		e.exec(`UPDATE lf.transfers SET next_attempt_at = now() + interval '10 minutes', failed_attempts = 9 WHERE id = $1`, tr.ID)
+		must(t, change())
+		var waiting bool
+		must(t, e.db.Pool.QueryRow(e.ctx, `SELECT next_attempt_at IS NOT NULL FROM lf.transfers WHERE id = $1`, tr.ID).Scan(&waiting))
+		if waiting {
+			t.Errorf("%s: the transfer still waits", name)
+		}
+	}
+	if n, err := svc.RunDue(e.ctx, 10); n != 1 || err != nil {
+		t.Fatalf("RunDue: %d %v", n, err)
+	}
+	wantStatus(t, e.get(tr.ID), domain.StatusPosted)
+}
+
+// TestStalledServerDoesNotBlockHalt pauses a server in the middle of a transfer, when it holds
+// the source account and the gates of its caller.
+func TestStalledServerDoesNotBlockHalt(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	engine := policy.New(e.db)
+	svc := ledger.New(e.db, engine)
+	engine.UseSettler(svc)
+	src, dst := e.funded(100), e.account("0")
+	agent := storetest.Actor(t, e.db, e.ws, domain.PrincipalAgent, nil, domain.ScopeTransfersWrite)
+	human := storetest.Actor(t, e.db, e.ws, domain.PrincipalHuman, nil, domain.ScopeAll, domain.ScopeAgentsManage)
+	original := e.create(transfer(src, dst, 1))
+	original.InitiatedBy = agent.Principal.ID
+
+	stalled, resume := make(chan struct{}), make(chan struct{})
+	ended := make(chan error, 1)
+	go func() {
+		ended <- e.db.InWorkspace(e.ctx, e.ws, func(tx pgx.Tx) error {
+			defer close(stalled)
+			if err := engine.CheckRelease(e.ctx, tx, original, agent); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(e.ctx, `SELECT 1 FROM lf.accounts WHERE id = $1 FOR NO KEY UPDATE`, src); err != nil {
+				return err
+			}
+			stalled <- struct{}{}
+			<-resume
+			return nil
+		})
+	}()
+	<-stalled
+	ctx, cancel := context.WithTimeout(e.ctx, 18*time.Second)
+	defer cancel()
+	start := time.Now()
+	parallel(3, func(i int) {
+		var name string
+		var err error
+		switch i {
+		case 0:
+			name = "payment"
+			_, _, err = svc.CreateTransfer(ctx, e.actor, transfer(src, dst, 1))
+			if domain.IsCode(err, domain.CodePolicyWorkspaceHalted) {
+				err = nil // the halt won, which is an answer too
+			}
+		case 1:
+			name = "freeze"
+			_, err = engine.FreezePrincipal(ctx, human, agent.Principal.ID, "stalled")
+		case 2:
+			name = "halt"
+			_, err = engine.HaltWorkspace(ctx, human, "stalled")
+		}
+		if err != nil {
+			t.Errorf("%s after %s: %v", name, time.Since(start).Round(time.Second), err)
+		}
+	})
+	close(resume)
+	if err := <-ended; err == nil {
+		t.Error("the stalled transaction committed")
+	}
 }

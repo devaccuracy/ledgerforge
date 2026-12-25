@@ -26,6 +26,10 @@ func (s *Service) ReverseTransfer(ctx context.Context, a domain.Actor, id string
 			return err
 		}
 		now := store.Now()
+		// Before anything that describes the original.
+		if err := s.admitter.CheckRelease(ctx, tx, original, a); err != nil {
+			return refuse(settleRequest(original, a, now), err)
+		}
 		d := reversalDraft(a, original, in, now)
 		prior, exists, err := findReference(ctx, tx, a.WorkspaceID, in.Reference)
 		if err != nil {

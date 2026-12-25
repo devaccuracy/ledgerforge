@@ -46,15 +46,25 @@ func (s *Service) PreviewReversal(ctx context.Context, a domain.Actor, id string
 	if err != nil {
 		return domain.Preview{}, err
 	}
-	return s.previewWith(ctx, a, func(tx pgx.Tx, now time.Time) (*draft, *storedTransfer, error) {
-		rows, err := tx.Query(ctx, selectTransfer+` WHERE t.workspace_id = $1 AND t.id = $2`, a.WorkspaceID, id)
+	// CheckRelease takes locks, which the read-only preview cannot. Its answer still holds
+	// there, because the initiator of a transfer never changes.
+	err = s.write(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
+		original, err := readTransfer(ctx, tx, a.WorkspaceID, id)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
-		original, err := pgx.CollectExactlyOneRow(rows, scanTransfer)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil, domain.NotFound("transfer", id)
-		}
+		return refuse(settleRequest(original, a, store.Now()), s.admitter.CheckRelease(ctx, tx, original, a))
+	})
+	if r, ok := errors.AsType[*refusal](err); ok {
+		e := r.denial
+		return domain.Preview{Error: e, Effects: []domain.AccountEffect{},
+			Policy: domain.PolicyOutcome{Decision: domain.DecisionDenied, Code: e.Code, Message: e.Message, Details: e.Details}}, nil
+	}
+	if err != nil {
+		return domain.Preview{}, err
+	}
+	return s.previewWith(ctx, a, func(tx pgx.Tx, now time.Time) (*draft, *storedTransfer, error) {
+		original, err := readTransfer(ctx, tx, a.WorkspaceID, id)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -68,6 +78,18 @@ func (s *Service) PreviewReversal(ctx context.Context, a domain.Actor, id string
 		}
 		return d, nil, fillReversal(ctx, tx, a.WorkspaceID, d, original, in)
 	})
+}
+
+func readTransfer(ctx context.Context, tx pgx.Tx, workspaceID, id string) (domain.Transfer, error) {
+	rows, err := tx.Query(ctx, selectTransfer+` WHERE t.workspace_id = $1 AND t.id = $2`, workspaceID, id)
+	if err != nil {
+		return domain.Transfer{}, err
+	}
+	t, err := pgx.CollectExactlyOneRow(rows, scanTransfer)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.Transfer{}, domain.NotFound("transfer", id)
+	}
+	return t, err
 }
 
 // previewWith runs the same decisions as a creation in a read-only snapshot. prepare returns
@@ -119,23 +141,31 @@ func (s *Service) preview(ctx context.Context, tx pgx.Tx, a domain.Actor, d *dra
 		return nil
 	}
 
+	// Policy decides before balances do, so its refusal is the one a creation would report.
+	if p.Policy.Decision == domain.DecisionDenied {
+		return outcomeError(p.Policy)
+	}
+
 	ids := accountIDs(d.t)
 	b, err := loadBook(ctx, tx, a.WorkspaceID, ids, false)
 	if err != nil {
 		return err
 	}
-	for _, id := range ids {
-		acc := b.accounts[id]
-		p.Effects = append(p.Effects, domain.AccountEffect{AccountID: id, Asset: acc.asset, Before: acc.counter})
+	mayRead := a.Can(domain.ScopeLedgerRead)
+	if mayRead {
+		for _, id := range ids {
+			acc := b.accounts[id]
+			p.Effects = append(p.Effects, domain.AccountEffect{AccountID: id, Asset: acc.asset, Before: acc.counter})
+		}
 	}
 	err = d.apply(b, p.Policy.Decision, now)
 	for i := range p.Effects {
 		p.Effects[i].After = b.accounts[p.Effects[i].AccountID].counter
 	}
 	p.Status = d.t.Status
-	// Policy decides before balances do, so its refusal is the one a creation would report.
-	if p.Policy.Decision == domain.DecisionDenied {
-		return outcomeError(p.Policy)
+	if e, ok := errors.AsType[*domain.Error](err); ok && e.Code == domain.CodeInsufficientFunds && !mayRead {
+		return domain.E(e.Status, e.Code, "account %s does not have the funds for this transfer", e.Details["account_id"]).
+			With("account_id", e.Details["account_id"]).With("requested", e.Details["requested"])
 	}
 	return err
 }

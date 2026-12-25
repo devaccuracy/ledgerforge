@@ -72,15 +72,27 @@ schema in `internal/store/migrations` defines storage. If they disagree, fix the
 - **Reversal** is a new transfer with source and destination swapped, linked by `reverses_id`,
   and is subject to the caller's policy. The total reversed per leg cannot exceed what was
   captured (`reversal_exceeds_posted`, 422). Reversals cannot be reversed. A reversal may take
-  the original destination below its floor only if that account's floor allows it.
+  the original destination below its floor only if that account's floor allows it. An agent may
+  reverse, or preview reversing, only transfers it may settle: its own and those of its descendants.
+- **Preview** runs the same decisions and changes nothing. `effects`, the balances before and after,
+  is filled only for a caller with `ledger:read`, and is empty when policy refuses. Without that scope an
+  `insufficient_funds` error in a preview names the account but not what it has.
 - **Expiry.** A hold past `expires_at` is released by the worker and cannot be captured, even
-  if the worker has not run yet.
-- **Scheduled transfers** are admitted at execution, under the policy in force then. A transfer
-  whose initiator is revoked or frozen, or whose workspace is halted at that moment fails for good,
-  and the refusal is recorded in the same transaction. Scopes were checked when it was scheduled:
-  taking a scope away from a person does not cancel what they scheduled, revoking or freezing them does.
+  if the worker has not run yet. The worker handles expiries before scheduled transfers.
+- **Scheduled transfers** are admitted at execution, under the policy and scopes in force then. A
+  transfer whose initiator lost `transfers:write`, or is frozen, or whose workspace is halted at that
+  moment fails for good, and the refusal is recorded in the same transaction. A malfunction, such as a
+  lock that stays taken for 5 seconds or a policy that cannot be read, is not a refusal: the worker
+  tries again after 2, 4, 8 seconds and so on, up to 10 minutes. Changing or deleting any policy in the
+  workspace ends that wait; for any other repair it can take up to 10 minutes to show.
 - **Batch** is one database transaction. One failure rolls back everything, and the error's
   details carry `index`. Policy denials in a batch are still recorded.
+- **A stalled server does not keep its locks.** On every connection PostgreSQL ends a transaction that
+  is idle for 10 seconds, and TCP keepalives notice a vanished host within about 30 seconds. A request
+  waits at most 20 seconds for a lock, so a payment, freeze or halt gets through once the stalled
+  session has ended; past that it fails with `unavailable` (503) and can be repeated. Read-only
+  transactions, such as audit verification, and migrations have no idle limit, and the lock that
+  elects the scheduler has one of 2 minutes.
 - Transactions follow the lock order in `internal/domain/ports.go`.
 
 ## Principals, scopes and keys
@@ -338,7 +350,7 @@ There is no approve tool: an agent must not be able to approve.
 
 Environment only: `LF_DATABASE_URL` (required), `LF_LISTEN` (`:8420`), `LF_OPERATOR_TOKEN`,
 `LF_SIGNING_KEY` (base64 Ed25519 seed), `LF_TRUSTED_KEYS` (comma-separated base64 Ed25519 public keys
-that `verify` and `receipt verify` also accept, such as keys retired by rotation), `LF_MAX_CONNS`,
+that `verify` and `receipt verify` also accept, such as keys retired by rotation), `LF_MAX_CONNS` (at least 2),
 `LF_LOG_LEVEL`, `LF_MCP_ENABLED` (`true`), `LF_WEBHOOK_ALLOW_PRIVATE`, `LF_RATE_LIMIT_RPS` (per API key,
 and per client address for failed authentication; unset or 0 disables both).
 `ledgerforge serve` migrates, serves HTTP and runs the workers. `--no-workers` and `ledgerforge worker` split them.
