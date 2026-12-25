@@ -209,9 +209,7 @@ func loadFamily(ctx context.Context, q domain.Querier, a domain.Actor, lock bool
 		if !keyValid {
 			return f, unauthenticated()
 		}
-		if n.Policy, err = row.policy(n.Principal.ID); err != nil {
-			return f, err
-		}
+		n.Policy, n.Unreadable = row.policy(n.Principal.ID)
 		f.nodes[n.Principal.ID] = n
 	}
 	if err := rows.Err(); err != nil {

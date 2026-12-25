@@ -25,13 +25,15 @@ type policyRow struct {
 
 func (r *policyRow) fields() []any { return []any{&r.version, &r.document, &r.updatedBy, &r.updatedAt} }
 
+// policy returns the policy together with an error if only its document cannot be read.
 func (r *policyRow) policy(principalID string) (*domain.Policy, error) {
 	if r.version == nil {
 		return nil, nil
 	}
 	p := domain.Policy{PrincipalID: principalID, Version: *r.version, UpdatedBy: r.updatedBy, UpdatedAt: *r.updatedAt}
 	if err := json.Unmarshal(r.document, &p.Document); err != nil {
-		return nil, fmt.Errorf("policy of %s is unreadable: %w", principalID, err)
+		p.Document = domain.PolicyDocument{}
+		return &p, fmt.Errorf("policy of %s is unreadable: %w", principalID, err)
 	}
 	return &p, nil
 }
@@ -41,6 +43,9 @@ func (s *Service) GetPolicy(ctx context.Context, a domain.Actor, principalID str
 	err := s.read(ctx, a, func(tx pgx.Tx) error {
 		path, err := loadReadable(ctx, tx, a, principalID)
 		if err != nil {
+			return err
+		}
+		if err := readable(path[len(path)-1:]); err != nil {
 			return err
 		}
 		p := path[len(path)-1].Policy
@@ -268,6 +273,9 @@ func (s *Service) EffectivePolicy(ctx context.Context, a domain.Actor, principal
 	err := s.read(ctx, a, func(tx pgx.Tx) error {
 		path, err := loadReadable(ctx, tx, a, principalID)
 		if err != nil {
+			return err
+		}
+		if err := readable(path); err != nil {
 			return err
 		}
 		var accounts []string

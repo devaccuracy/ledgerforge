@@ -235,6 +235,9 @@ func (s *Service) decideApproval(ctx context.Context, tx pgx.Tx, a domain.Actor,
 	}
 
 	if in.Approve {
+		if err := readable(requester, decider); err != nil {
+			return none, err
+		}
 		check := evaluation{Workspace: fam.workspace, Path: requester, Legs: transfer.Legs, Intent: transfer.Intent, Now: now, Recheck: true}
 		if err := loadRuleInput(ctx, tx, ws, &check); err != nil {
 			return none, err

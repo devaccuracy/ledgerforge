@@ -111,6 +111,9 @@ func (s *Service) LockBudgets(ctx context.Context, tx pgx.Tx, reqs []domain.Admi
 			return errNoTime
 		}
 		in := evaluation{Operator: req.Actor.Operator, Path: fam.path(req.Actor.Principal.ID), Legs: req.Legs, Now: req.Now}
+		if err := readable(in.Path); err != nil {
+			return err
+		}
 		b.add(in.chargeKeys(), in.Now)
 	}
 	if len(b.principals) == 0 {
@@ -172,6 +175,9 @@ func decide(ctx context.Context, q domain.Querier, req domain.AdmissionRequest, 
 		return in, domain.PolicyOutcome{}, err
 	}
 	in.Workspace, in.Path = fam.workspace, fam.path(id)
+	if err := readable(in.Path); err != nil {
+		return in, domain.PolicyOutcome{}, err
+	}
 	if in.Operator {
 		return in, evaluate(in), nil
 	}
@@ -409,6 +415,9 @@ func (s *Service) CheckSettle(ctx context.Context, tx pgx.Tx, transfer domain.Tr
 	ws := actor.WorkspaceID
 	fam, err := loadFamily(ctx, tx, actor, true, transfer.InitiatedBy, callerID(actor))
 	if err != nil {
+		return err
+	}
+	if err := readable(fam.path(transfer.InitiatedBy), fam.path(callerID(actor))); err != nil {
 		return err
 	}
 	if out := blocked(fam.workspace, fam.path(transfer.InitiatedBy)); out != nil {

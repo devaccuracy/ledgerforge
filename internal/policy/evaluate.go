@@ -21,6 +21,20 @@ const (
 type node struct {
 	Principal domain.Principal
 	Policy    *domain.Policy
+	// Unreadable is set if the stored document cannot be parsed. Policy then has no rules, which
+	// allows nothing, and whatever applies or shows rules returns this error through readable.
+	Unreadable error
+}
+
+// readable must pass before the rules on paths are used. Managing a principal does not need it,
+// so that a policy that cannot be read can be replaced.
+func readable(paths ...[]node) error {
+	for _, n := range slices.Concat(paths...) {
+		if n.Unreadable != nil {
+			return n.Unreadable
+		}
+	}
+	return nil
 }
 
 type usageKey struct{ Principal, Asset, Window string }

@@ -903,3 +903,59 @@ func TestExpectedPolicyVersion(t *testing.T) {
 		f.must(f.s.DeletePolicy(f.ctx, f.op, id, &want))
 	}
 }
+
+// A stored policy that cannot be read stops all money below it, but not its own repair.
+func TestUnreadablePolicyCanBeRepaired(t *testing.T) {
+	f := setup(t)
+	approver := f.actor(domain.PrincipalHuman, nil, domain.ScopeApprovalsDecide)
+	repairs := map[string]func(id string) error{
+		"put":    func(id string) error { _, err := f.s.PutPolicy(f.ctx, f.op, id, usd(nil), new(int64(1))); return err },
+		"delete": func(id string) error { return f.s.DeletePolicy(f.ctx, f.op, id, new(int64(1))) },
+		"freeze": func(id string) error { _, err := f.s.FreezePrincipal(f.ctx, f.op, id, ""); return err },
+		"revoke": func(id string) error { _, err := f.s.RevokePrincipal(f.ctx, f.op, id); return err },
+	}
+	for name, repair := range repairs {
+		parent := f.actor(domain.PrincipalService, nil, domain.ScopeAll)
+		child := f.agent(&parent)
+		f.policy(parent, usd(nil))
+		f.policy(child, usd(func(r *domain.Rule) { r.ApprovalAbove = amt(10) }))
+		held, _, err := f.submit(f.request(child, 5), domain.ModeHold)
+		f.must(err)
+		waiting, err := f.spend(child, 11)
+		f.must(err)
+		_, err = f.db.Pool.Exec(f.ctx, `UPDATE lf.policies SET document = '{"rules":"x"}' WHERE principal_id = $1`, parent.Principal.ID)
+		f.must(err)
+
+		for _, a := range []domain.Actor{parent, child} {
+			_, spend := f.spend(a, 1)
+			_, preview := f.s.Preview(f.ctx, f.db.Pool, f.request(a, 1))
+			_, view := f.s.EffectivePolicy(f.ctx, f.op, a.Principal.ID)
+			_, approve := f.s.DecideApproval(f.ctx, approver, waiting.ApprovalID, domain.DecideApproval{Approve: true})
+			for what, err := range map[string]error{
+				"spend": spend, "preview": preview, "effective policy": view, "approve": approve,
+				"budgets": f.tx(func(tx pgx.Tx) error { return f.s.LockBudgets(f.ctx, tx, []domain.AdmissionRequest{f.request(a, 1)}) }),
+				"settle":  f.tx(func(tx pgx.Tx) error { return f.s.CheckSettle(f.ctx, tx, held, a) }),
+			} {
+				if err == nil || !strings.Contains(err.Error(), "unreadable") {
+					t.Errorf("%s with an unreadable policy: %v", what, err)
+				}
+			}
+		}
+		_, err = f.s.GetPolicy(f.ctx, f.op, parent.Principal.ID)
+		if err == nil {
+			t.Error("an unreadable policy was shown")
+		}
+		if _, err := f.s.PutPolicy(f.ctx, f.op, child.Principal.ID, usd(nil), nil); err == nil {
+			t.Error("a policy was compared with an unreadable one above it")
+		}
+
+		if err := repair(parent.Principal.ID); err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if name == "put" || name == "delete" {
+			_, err = f.spend(child, 1)
+			f.must(err)
+		}
+	}
+}

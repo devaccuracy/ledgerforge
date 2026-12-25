@@ -96,6 +96,9 @@ func checkNarrows(doc domain.PolicyDocument, ancestors []node, ledgers map[strin
 	if doc.DenyAll {
 		return nil
 	}
+	if err := readable(ancestors); err != nil {
+		return err
+	}
 	if n := uncoveredAgent(ancestors); n != nil {
 		return exceeds(n.Principal.ID, "rules", "%s has no policy, so it has nothing to delegate; give it a policy first", label(n.Principal))
 	}
