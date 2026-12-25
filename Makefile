@@ -15,7 +15,7 @@ lint:
 test:
 	go test -race -count=1 ./...
 
-# Needs Node 20 or later and Python 3.10 or later.
+# Needs Node 20 or later and Python 3.11 or later.
 test-sdk:
 	cd sdk/go && go vet ./... && go test -race -count=1 ./...
 	cd sdk/typescript && npm install --no-audit --no-fund --silent && npm test
