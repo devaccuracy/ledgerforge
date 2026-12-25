@@ -41,7 +41,10 @@ var settings = map[string]string{
 	"tcp_user_timeout":        "30s",
 }
 
-type DB struct{ Pool *pgxpool.Pool }
+type DB struct {
+	Pool *pgxpool.Pool
+	role atomic.Pointer[string] // see role.go
+}
 
 func Open(ctx context.Context, url string, maxConns int32) (*DB, error) {
 	cfg, err := pgxpool.ParseConfig(url)
@@ -154,11 +157,11 @@ func (db *DB) inWorkspace(ctx context.Context, workspaceID string, opts pgx.TxOp
 		return err
 	}
 	return db.retry(ctx, opts, func(tx pgx.Tx) error {
-		scope := `SELECT set_config('lf.workspace_id', $1, true), set_config('role', 'lf_tenant', true)`
+		scope := `SELECT set_config('lf.workspace_id', $1, true), set_config('role', $2, true)`
 		if opts.AccessMode == pgx.ReadOnly {
 			scope += `, set_config('idle_in_transaction_session_timeout', '0', true), set_config('tcp_user_timeout', '0', true)`
 		}
-		if _, err := tx.Exec(ctx, scope, workspaceID); err != nil {
+		if _, err := tx.Exec(ctx, scope, workspaceID, role); err != nil {
 			return err
 		}
 		return fn(tx)

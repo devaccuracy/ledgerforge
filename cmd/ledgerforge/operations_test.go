@@ -192,7 +192,7 @@ func TestDatabaseStats(t *testing.T) {
 	exec(`UPDATE lf.webhook_deliveries SET created_at = now() - interval '500 seconds' WHERE event_id = 'evt_2'`)
 	exec(`UPDATE lf.webhook_deliveries SET created_at = now() - interval '900 seconds' WHERE endpoint_id = 'whk_off'`)
 	exec(`UPDATE lf.webhook_endpoints SET enabled = false WHERE id = 'whk_off'`)
-	exec(`INSERT INTO lf.sealing_stops (workspace_id, problem) VALUES ($1, 'x')`, ws)
+	exec(`INSERT INTO lf.sealing_stops (workspace_id, problem, remembered_seq, remembered_hash) VALUES ($1, 'x', 1, '\x00')`, ws)
 	// Due, put off after a failure, and not due yet: two of three count.
 	for status, column := range map[string]string{"scheduled": "execute_at", "held": "expires_at"} {
 		exec(`INSERT INTO lf.transfers (id, workspace_id, reference, fingerprint, kind, mode, status, initiated_by, effective_at, next_attempt_at, `+column+`)

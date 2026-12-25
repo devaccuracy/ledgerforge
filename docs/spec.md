@@ -81,12 +81,13 @@ schema in `internal/store/migrations` defines storage. If they disagree, fix the
   scheduled transfer that fails stores only the code.
 - **Expiry.** A hold past `expires_at` is released by the worker and cannot be captured, even
   if the worker has not run yet. The worker handles expiries before scheduled transfers.
-- **Scheduled transfers** are admitted at execution, under the policy and scopes in force then. A
-  transfer whose initiator lost `transfers:write`, or is frozen, or whose workspace is halted at that
-  moment fails for good, and the refusal is recorded in the same transaction. A malfunction, such as a
-  lock that stays taken for 5 seconds or a policy that cannot be read, is not a refusal: the worker
-  tries again after 2, 4, 8 seconds and so on, up to 10 minutes. Changing or deleting any policy in the
-  workspace ends that wait; for any other repair it can take up to 10 minutes to show.
+- **Scheduled transfers** are admitted at execution, under the policy in force then. A transfer
+  whose initiator is revoked or frozen, or whose workspace is halted at that moment fails for good,
+  and the refusal is recorded in the same transaction. Scopes were checked when it was scheduled:
+  taking a scope away from a person does not cancel what they scheduled, revoking or freezing them does.
+  A malfunction, such as a lock that stays taken for 5 seconds or a policy that cannot be read, is not a
+  refusal: the worker tries again after 2, 4, 8 seconds and so on, up to 10 minutes. Changing or deleting
+  any policy in the workspace ends that wait; for any other repair it can take up to 10 minutes to show.
 - **Batch** is one database transaction. One failure rolls back everything, and the error's
   details carry `index`. Policy denials in a batch are still recorded.
 - **A stalled server does not keep its locks.** On every connection PostgreSQL ends a transaction that
@@ -374,6 +375,15 @@ An environment variable that starts with `LF_` and is not known is named in a wa
 **Clocks.** All servers must have synchronised clocks (NTP). Budget windows, schedules, and the expiry of
 holds, approvals and keys use the clock of the server that handles the request, not the database's, so a
 server whose clock is wrong charges the wrong hour or day and expires things too early or too late.
+
+### Database access
+
+The login needs to own the database and to have CREATEROLE; it need not be a superuser. Requests run as
+a role that row-level security applies to. Every database has its own, named in `public.lf_tenant_role`,
+so deployments that share a server cannot read each other's data if they use different logins. `migrate`
+creates the role, creates it again after a restore, gives a copied database a new one, and repairs its
+grants. It also revokes CONNECT on the database from PUBLIC: grant it by name to any other login that
+needs it, such as one for backups. Dropping a database leaves its role behind.
 
 ## CLI
 

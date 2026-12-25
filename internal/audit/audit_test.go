@@ -1169,6 +1169,40 @@ func TestDenialsNeedTheirAdmission(t *testing.T) {
 	}
 }
 
+func TestSwitchingSigningOnDoesNotDelayNewEvents(t *testing.T) {
+	db := storetest.New(t)
+	f := newFixture(t, db, nil)
+	f.tamper(`INSERT INTO lf.workspaces (id, name) SELECT 'wsp_' || i, 'x' FROM generate_series(1, 500) i`)
+	f.tamper(`INSERT INTO lf.events (id, workspace_id, type, subject_type, subject_id, actor_id, payload, occurred_at)
+		SELECT 'evt_x' || i, 'wsp_' || i, 'test.event', 'test', 'x', 'x', '{}', now() FROM generate_series(1, 500) i`)
+	f.seal(0)
+	keyed := New(db, signer(t, 1))
+	done := make(chan error, 1)
+	go func() { _, err := keyed.Seal(ctx, 0); done <- err }()
+	count := func(where string) (n int) {
+		if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM lf.checkpoints WHERE signature IS NOT NULL AND workspace_id `+where, f.ws).Scan(&n); err != nil {
+			t.Error(err)
+		}
+		return n
+	}
+	for count("<> $1") == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	f.post()
+	for count("= $1") == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if n := count("<> $1"); n > 400 {
+		t.Errorf("%d other workspaces were signed first", n)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n := count("<> $1"); n != 500 {
+		t.Errorf("%d of 500 quiet workspaces were signed", n)
+	}
+}
+
 func TestContentionIsUnavailable(t *testing.T) {
 	db := storetest.New(t)
 	f := newFixture(t, db, nil)
