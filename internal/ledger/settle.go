@@ -113,18 +113,28 @@ func settleRequest(t domain.Transfer, a domain.Actor, now time.Time) domain.Admi
 
 func (s *Service) checkCapture(ctx context.Context, tx pgx.Tx, t domain.Transfer, a domain.Actor, now time.Time) error {
 	req := settleRequest(t, a, now)
+	err := capturable(t, now)
+	if err == nil {
+		return refuse(req, s.admitter.CheckSettle(ctx, tx, t, a))
+	}
+	// The error describes the transfer, so whoever may not settle it gets only that refusal.
+	// CheckSettle makes the same check.
+	if denied := s.admitter.CheckRelease(ctx, tx, t, a); denied != nil {
+		return refuse(req, denied)
+	}
+	return refuse(req, err)
+}
+
+func capturable(t domain.Transfer, now time.Time) error {
 	switch t.Status {
 	case domain.StatusHeld:
+		return checkNotExpired(t, now)
 	case domain.StatusAwaitingApproval:
-		return refuse(req, domain.Denied(domain.CodePolicyApprovalPending, "transfer %s is waiting for approval", t.ID).
-			With("approval_id", t.ApprovalID))
+		return domain.Denied(domain.CodePolicyApprovalPending, "transfer %s is waiting for approval", t.ID).
+			With("approval_id", t.ApprovalID)
 	default:
 		return invalidState(t, "captured")
 	}
-	if err := checkNotExpired(t, now); err != nil {
-		return err
-	}
-	return refuse(req, s.admitter.CheckSettle(ctx, tx, t, a))
 }
 
 // checkNotExpired enforces the deadline even when the worker has not released the hold yet.
