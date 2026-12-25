@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"slices"
@@ -257,7 +258,14 @@ func (s *Service) CreateKey(ctx context.Context, a domain.Actor, principalID str
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, k.ID, a.WorkspaceID, p.ID, k.Name, hash[:], k.Hint, k.ExpiresAt, k.CreatedAt); err != nil {
 			return err
 		}
-		if _, err := store.Append(ctx, tx, a.WorkspaceID, store.EventKeyCreated, k.ID, actorID(a), k); err != nil {
+		// The verifier compares the digest with the stored hash, so a planted secret is noticed.
+		// It is a hash of the hash, because events reach webhooks.
+		digest := sha256.Sum256(hash[:])
+		payload := struct {
+			domain.APIKey
+			SecretDigest string `json:"secret_digest"`
+		}{k, hex.EncodeToString(digest[:])}
+		if _, err := store.Append(ctx, tx, a.WorkspaceID, store.EventKeyCreated, k.ID, actorID(a), payload); err != nil {
 			return err
 		}
 		k.Secret = public + "_" + secret // added only after the event was written

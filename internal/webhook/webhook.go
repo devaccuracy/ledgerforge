@@ -5,7 +5,9 @@ package webhook
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/netip"
@@ -111,9 +113,14 @@ func journal(ctx context.Context, tx pgx.Tx, a domain.Actor, typ string, e domai
 	if u, err := url.Parse(e.URL); err == nil {
 		host = u.Host
 	}
-	_, err := store.Append(ctx, tx, a.WorkspaceID, typ, e.ID, a.ID(), map[string]any{
-		"id": e.ID, "host": host, "event_types": e.EventTypes, "enabled": e.Enabled,
-	})
+	payload := map[string]any{"id": e.ID, "host": host, "event_types": e.EventTypes, "enabled": e.Enabled, "created_at": e.CreatedAt}
+	if typ == EventCreated {
+		// Neither can change, so the verifier compares them with this digest. The random secret
+		// also keeps the digest from confirming a guess at the URL.
+		digest := sha256.Sum256([]byte(e.Secret + "\n" + e.URL))
+		payload["destination_digest"] = hex.EncodeToString(digest[:])
+	}
+	_, err := store.Append(ctx, tx, a.WorkspaceID, typ, e.ID, a.ID(), payload)
 	return err
 }
 
