@@ -170,6 +170,9 @@ class LegAmount(TypedDict):
 
 
 class CaptureTransfer(TypedDict):
+    """keep_open requires a reference, which is unique per transfer and makes the capture safe to repeat."""
+
+    reference: NotRequired[str]
     legs: NotRequired[list[LegAmount]]
     keep_open: NotRequired[bool]
 

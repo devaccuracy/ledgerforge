@@ -26,8 +26,8 @@ for held in lf.transfers.each(status="held"):
     print(held["id"])
 ```
 
-Reads, previews, and creating or reversing transfers are retried after network errors, 429 and 5xx.
-Nothing else is.
+Reads, previews, creating and reversing transfers, and captures with a reference are retried after
+network errors, 429 and 5xx. Nothing else is.
 
 `verify_webhook(raw_body, header, secret)` checks a delivery. `verify_receipt(receipt, [public_key])`
 checks a receipt offline.

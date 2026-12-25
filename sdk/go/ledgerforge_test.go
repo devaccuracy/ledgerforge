@@ -95,8 +95,8 @@ func TestEveryMethodCallsItsEndpoint(t *testing.T) {
 		`POST /v2/transfers {"reference":"r","source":"@a","destination":"@b","asset":"USD","amount":"1250"}`:               func() error { _, err := s.Transfers.Create(ctx, pay); return err },
 		`POST /v2/transfers {"reference":"r","mode":"hold","source":"@a","destination":"@b","asset":"USD","amount":"1250"}`: func() error { _, err := s.Transfers.Hold(ctx, pay); return err },
 		`POST /v2/transfers/preview {"reference":"r"}`:                                                                      func() error { _, err := s.Transfers.Preview(ctx, CreateTransfer{Reference: "r"}); return err },
-		`POST /v2/transfers/t1/capture {"legs":[{"leg":0,"amount":"5"}],"keep_open":true}`: func() error {
-			_, err := s.Transfers.Capture(ctx, "t1", CaptureTransfer{Legs: []LegAmount{{0, "5"}}, KeepOpen: true})
+		`POST /v2/transfers/t1/capture {"reference":"c","legs":[{"leg":0,"amount":"5"}],"keep_open":true}`: func() error {
+			_, err := s.Transfers.Capture(ctx, "t1", CaptureTransfer{Reference: "c", Legs: []LegAmount{{0, "5"}}, KeepOpen: true})
 			return err
 		},
 		`POST /v2/transfers/t1/release`: func() error { _, err := s.Transfers.Release(ctx, "t1"); return err },
@@ -211,6 +211,11 @@ func TestRetriesOnlyWhereItIsSafe(t *testing.T) {
 				t.Errorf("%s after %d: %v, %d requests", name, r.status, err, len(s.got()))
 			}
 		}
+	}
+
+	s.reset(reply{}, reply{200, `{"id":"t1"}`, nil})
+	if got, err := s.Transfers.Capture(ctx, "t1", CaptureTransfer{Reference: "c"}); err != nil || got.ID != "t1" || len(s.got()) != 2 {
+		t.Errorf("capture with a reference: %v, %q", err, s.got())
 	}
 
 	limited := refusal(429, "rate_limited")

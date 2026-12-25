@@ -34,8 +34,8 @@ for held, err := range lf.Transfers.All(ctx, ledgerforge.TransferFilter{Status: 
 }
 ```
 
-Reads, previews, and creating or reversing transfers are retried after network errors, 429 and 5xx.
-Nothing else is.
+Reads, previews, creating and reversing transfers, and captures with a reference are retried after
+network errors, 429 and 5xx. Nothing else is.
 
 `VerifyWebhook(body, header, secret)` checks a delivery. `VerifyReceipt(receipt, []string{publicKey})`
 checks a receipt offline.

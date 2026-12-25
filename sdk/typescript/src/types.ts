@@ -78,7 +78,10 @@ export type CreateTransfer = TransferOptions & (
 );
 export type HoldTransfer = CreateTransfer & { mode?: "hold" };
 export interface LegAmount { leg: number; amount: Amount }
-export interface CaptureTransfer { legs?: LegAmount[]; keep_open?: boolean }
+/** `keep_open` requires a `reference`, which is unique per transfer and makes the capture safe to repeat. */
+export type CaptureTransfer =
+  | { reference?: string; legs?: LegAmount[]; keep_open?: false }
+  | { reference: string; legs?: LegAmount[]; keep_open: boolean };
 export interface ReverseTransfer {
   reference: string; description?: string; legs?: LegAmount[]; intent?: Intent; metadata?: Metadata;
 }

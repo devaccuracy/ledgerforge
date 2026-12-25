@@ -135,8 +135,10 @@ class Transfers {
   async preview(input: t.CreateTransfer): Promise<t.Preview> {
     return (await this.http.send<t.Preview>("POST", "/v2/transfers/preview", { body: input, retry: true })).data;
   }
-  /** Pays a hold. Not retried: with keep_open, a second capture would pay again. */
-  capture(transferId: string, input: t.CaptureTransfer = {}): Promise<t.Transfer> { return this.http.post(`/v2/transfers/${id(transferId)}/capture`, input); }
+  /** Pays a hold. Retried only with a reference, which makes sure that it cannot pay twice. */
+  async capture(transferId: string, input: t.CaptureTransfer = {}): Promise<t.Transfer> {
+    return (await this.http.send<t.Transfer>("POST", `/v2/transfers/${id(transferId)}/capture`, { body: input, retry: !!input.reference })).data;
+  }
   release(transferId: string): Promise<t.Transfer> { return this.http.post(`/v2/transfers/${id(transferId)}/release`); }
   /** Returns money. Retried automatically, because the reference makes it safe. */
   reverse(transferId: string, input: t.ReverseTransfer): Promise<TransferResult> { return this.#make(`/v2/transfers/${id(transferId)}/reverse`, input); }

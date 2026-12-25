@@ -20,8 +20,8 @@ info:
 
     **Lists** are newest first. Send `next_cursor` back as `cursor` until it is empty.
 
-    **Retries.** Reads are safe to repeat. Creating and reversing transfers are safe to repeat with the
-    same `reference`.
+    **Retries.** Reads are safe to repeat. Creating, capturing and reversing are safe to repeat with
+    the same `reference`.
 servers:
   - url: http://localhost:8420
 security:
@@ -1030,7 +1030,8 @@ paths:
         - Transfers
       summary: Pay some or all of a hold
       description: 'Without a body, captures everything. What is not captured is released unless `keep_open` is
-        true. **Not idempotent** with `keep_open`: read the transfer before you retry. Scope: `transfers:write`.'
+        true. With a `reference` it is safe to retry: repeating it returns the transfer as it is now and captures
+        nothing more, and different legs give `reference_conflict`. `keep_open` requires a `reference`. Scope: `transfers:write`.'
       parameters:
         - name: id
           in: path
@@ -2634,7 +2635,7 @@ components:
       in: header
       name: LedgerForge-Act-As
       description: 'Base64url JSON `{"id","name","scopes"}`: act as this person, with these scopes, instead of as
-        the operator.'
+        the operator. Moving money needs it, because every transfer belongs to a principal.'
   parameters:
     limit:
       name: limit
@@ -4239,6 +4240,11 @@ components:
     CaptureTransfer:
       type: object
       properties:
+        reference:
+          type: string
+          description: Your name for this capture, unique per transfer. Required with `keep_open`. It makes the
+            capture safe to repeat.
+          maxLength: 200
         legs:
           type: array
           items:
@@ -4249,10 +4255,11 @@ components:
           description: Keep the rest reserved instead of releasing it.
       additionalProperties: false
       examples:
-        - legs:
+        - reference: shipment-1
+          legs:
             - leg: 0
               amount: '1000'
-          keep_open: false
+          keep_open: true
     ReverseTransfer:
       type: object
       required:
@@ -4297,7 +4304,7 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Scope'
-          description: A subset of the parent's scopes.
+          description: A subset of the parent's scopes. An agent can never hold `agents:manage` or `approvals:decide`.
         policy:
           $ref: '#/components/schemas/PolicyDocument'
         metadata:

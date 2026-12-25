@@ -185,10 +185,12 @@ type LegAmount struct {
 	Amount Amount `json:"amount"`
 }
 
-// CaptureTransfer pays everything held when Legs is empty. The rest is released unless KeepOpen.
+// CaptureTransfer pays everything held when Legs is empty. The rest is released unless KeepOpen,
+// which requires a Reference. It is unique per transfer and makes the capture safe to repeat.
 type CaptureTransfer struct {
-	Legs     []LegAmount `json:"legs,omitempty"`
-	KeepOpen bool        `json:"keep_open,omitempty"`
+	Reference string      `json:"reference,omitempty"`
+	Legs      []LegAmount `json:"legs,omitempty"`
+	KeepOpen  bool        `json:"keep_open,omitempty"`
 }
 
 type ReverseTransfer struct {

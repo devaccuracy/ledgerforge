@@ -1,8 +1,8 @@
 // Package ledgerforge is a client for LedgerForge, a double-entry ledger where AI agents are
 // first-class actors. It has no dependencies.
 //
-// Reads, previews, and creating or reversing transfers are retried after network errors, 429
-// and 5xx, because they cannot take effect twice. Nothing else is retried.
+// Reads, previews, creating and reversing transfers, and captures with a reference are retried
+// after network errors, 429 and 5xx, because they cannot take effect twice. Nothing else is.
 package ledgerforge
 
 import (

@@ -68,7 +68,7 @@ class ClientTest(unittest.TestCase):
             (lambda: lf.transfers.create(pay), "POST /v2/transfers", pay),
             (lambda: lf.transfers.hold(pay), "POST /v2/transfers", {**pay, "mode": "hold"}),
             (lambda: lf.transfers.preview(pay), "POST /v2/transfers/preview", pay),
-            (lambda: lf.transfers.capture("t1", {"keep_open": True}), "POST /v2/transfers/t1/capture", {"keep_open": True}),
+            (lambda: lf.transfers.capture("t1", {"reference": "c", "keep_open": True}), "POST /v2/transfers/t1/capture", {"reference": "c", "keep_open": True}),
             (lambda: lf.transfers.release("t1"), "POST /v2/transfers/t1/release", None),
             (lambda: lf.transfers.reverse("t1", {"reference": "x"}), "POST /v2/transfers/t1/reverse", {"reference": "x"}),
             (lambda: lf.transfers.get("t1"), "GET /v2/transfers/t1", None),
@@ -140,6 +140,10 @@ class ClientTest(unittest.TestCase):
             Stub.replies = [refusal(500, "internal")]
             self.assertRaises(LedgerForgeError, call)
             self.assertEqual(len(Stub.requests), 2)
+
+        Stub.requests, Stub.replies = [], [(0, None, {}), (200, {"id": "t1"}, {})]
+        self.assertEqual(lf.transfers.capture("t1", {"reference": "c"})["id"], "t1")
+        self.assertEqual(len(Stub.requests), 2)
 
         self.waits.clear()
         status, body, _ = refusal(429, "rate_limited")

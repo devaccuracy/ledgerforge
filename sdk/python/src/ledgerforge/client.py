@@ -160,8 +160,9 @@ class Transfers(_Resource):
         return self._http.send("POST", _path("transfers", "preview"), body=transfer, retry=True)[0]
 
     def capture(self, transfer_id: str, capture: t.CaptureTransfer | None = None) -> t.Transfer:
-        """Pays a hold. Not retried: with keep_open, a second capture would pay again."""
-        return self._http.post(_path("transfers", transfer_id, "capture"), capture or {})
+        """Pays a hold. Retried only with a reference, which makes sure that it cannot pay twice."""
+        body = capture or {}
+        return self._http.send("POST", _path("transfers", transfer_id, "capture"), body=body, retry=bool(body.get("reference")))[0]
 
     def release(self, transfer_id: str) -> t.Transfer:
         return self._http.post(_path("transfers", transfer_id, "release"))

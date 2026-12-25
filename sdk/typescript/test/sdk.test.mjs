@@ -31,7 +31,7 @@ test("every method calls its endpoint", async () => {
     [() => lf.transfers.create(payment), "POST /v2/transfers", payment],
     [() => lf.transfers.hold(payment), "POST /v2/transfers", { ...payment, mode: "hold" }],
     [() => lf.transfers.preview(payment), "POST /v2/transfers/preview", payment],
-    [() => lf.transfers.capture("t1", { keep_open: true }), "POST /v2/transfers/t1/capture", { keep_open: true }],
+    [() => lf.transfers.capture("t1", { reference: "c", keep_open: true }), "POST /v2/transfers/t1/capture", { reference: "c", keep_open: true }],
     [() => lf.transfers.release("t1"), "POST /v2/transfers/t1/release"],
     [() => lf.transfers.reverse("t1", { reference: "x" }), "POST /v2/transfers/t1/reverse", { reference: "x" }],
     [() => lf.transfers.get("t1"), "GET /v2/transfers/t1"],
@@ -108,6 +108,10 @@ test("retries only where it is safe", async () => {
     await assert.rejects(call(), LedgerForgeError);
     assert.equal(requests.length, 2);
   }
+
+  requests = []; replies = []; reply(0); reply(200, { id: "t1" });
+  assert.equal((await lf.transfers.capture("t1", { reference: "c" })).id, "t1");
+  assert.equal(requests.length, 2);
 
   requests = []; reply(429, { error: { code: "rate_limited", message: "", details: {} } }, { "Retry-After": "1" }); reply(200, {});
   const start = Date.now();

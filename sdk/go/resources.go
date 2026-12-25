@@ -32,9 +32,12 @@ func (s *Transfers) Preview(ctx context.Context, in CreateTransfer) (Preview, er
 	return out, err
 }
 
-// Capture pays a hold. It is not retried: with KeepOpen, a second capture would pay again.
+// Capture pays a hold. It is retried only with a Reference, which makes sure that it cannot
+// pay twice.
 func (s *Transfers) Capture(ctx context.Context, id string, in CaptureTransfer) (Transfer, error) {
-	return post[Transfer](ctx, s.c, path("transfers", id, "capture"), in)
+	var out Transfer
+	_, err := s.c.send(ctx, http.MethodPost, path("transfers", id, "capture"), nil, in, &out, in.Reference != "")
+	return out, err
 }
 
 func (s *Transfers) Release(ctx context.Context, id string) (Transfer, error) {

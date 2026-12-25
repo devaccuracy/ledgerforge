@@ -23,8 +23,8 @@ try {
 for await (const t of lf.transfers.each({ status: "held" })) console.log(t.id);
 ```
 
-Reads, previews, and creating or reversing transfers are retried after network errors, 429 and 5xx.
-Nothing else is.
+Reads, previews, creating and reversing transfers, and captures with a reference are retried after
+network errors, 429 and 5xx. Nothing else is.
 
 `verifyWebhook(rawBody, header, secret)` checks a delivery. `verifyReceipt(receipt, [publicKey])`
 checks a receipt offline; it needs Ed25519 in Web Crypto, which current Node versions have.
