@@ -37,7 +37,9 @@ func (a *app) demo(ctx context.Context, args []string) error {
 	}
 	fmt.Fprintln(a.stderr, "Created a demo workspace. The company and its data are fictional.")
 	fmt.Fprintln(a.stderr, "Key of the supplier payments agent, for trying the API or MCP:")
-	fmt.Fprintln(a.stderr, "  "+d.key)
+	fmt.Fprintln(a.stderr, "  "+d.agentKey)
+	fmt.Fprintln(a.stderr, "Key of the finance desk, which approves larger payments. Do not give it to an agent:")
+	fmt.Fprintln(a.stderr, "  "+d.approverKey)
 	fmt.Fprintln(a.stdout, *workspace)
 	return nil
 }
@@ -49,8 +51,9 @@ type seeder struct {
 	op  domain.Actor
 	run string // makes references unique per run
 	n   int
-	key string
 	err error
+
+	agentKey, approverKey string
 }
 
 func (d *seeder) seed() {
@@ -148,11 +151,27 @@ func (d *seeder) seed() {
 	if d.err == nil {
 		_, d.err = d.s.agents.FreezePrincipal(d.ctx, d.op, research.Principal.ID, "Unusual request pattern, under review")
 	}
-	if d.err == nil {
-		var k domain.APIKey
-		k, d.err = d.s.agents.CreateKey(d.ctx, d.op, suppliers.Principal.ID, domain.CreateKey{Name: "demo"})
-		d.key = k.Secret
+	d.agentKey = d.key(suppliers.Principal.ID)
+	d.approverKey = d.key(d.approver("Finance desk"))
+}
+
+func (d *seeder) approver(name string) string {
+	if d.err != nil {
+		return ""
 	}
+	var p domain.Principal
+	p, d.err = d.s.agents.CreatePrincipal(d.ctx, d.op, domain.CreatePrincipal{Kind: domain.PrincipalHuman, Name: name,
+		Scopes: []string{domain.ScopeLedgerRead, domain.ScopeTransfersRead, domain.ScopeApprovalsRead, domain.ScopeApprovalsDecide}})
+	return p.ID
+}
+
+func (d *seeder) key(principalID string) string {
+	if d.err != nil {
+		return ""
+	}
+	var k domain.APIKey
+	k, d.err = d.s.agents.CreateKey(d.ctx, d.op, principalID, domain.CreateKey{Name: "demo"})
+	return k.Secret
 }
 
 func (d *seeder) ref() string {

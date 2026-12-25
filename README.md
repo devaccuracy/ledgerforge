@@ -30,8 +30,9 @@ docker compose up --build -d --wait
 docker compose exec ledgerforge /ledgerforge demo
 ```
 
-`demo` fills a workspace with a fictional travel company and prints the key of its supplier payments agent.
-That agent may pay hotels and airlines, up to 20,000 USD at a time, and needs a person above 5,000 USD.
+`demo` fills a workspace with a fictional travel company and prints two keys: one for its supplier payments
+agent, and one for the finance desk. The agent may pay hotels and airlines, up to 20,000 USD at a time, and needs
+a person above 5,000 USD.
 
 ```sh
 export KEY=lfk_...   # printed by demo
@@ -52,6 +53,16 @@ curl -s localhost:8420/v2/transfers -H "Authorization: Bearer $KEY" -d '{
 curl -s localhost:8420/v2/transfers -H "Authorization: Bearer $KEY" -d '{
   "reference": "invoice-3003", "source": "@cash-usd", "destination": "@hotels-usd",
   "asset": "USD", "amount": "3000000", "intent": {"rationale": "Prepay the season"}
+}'
+```
+
+The second answer has an `approval_id`. Approve it as the finance desk, and the payment is posted:
+
+```sh
+export APPROVER=lfk_...   # the other key printed by demo
+
+curl -s localhost:8420/v2/approvals/apr_.../approve -H "Authorization: Bearer $APPROVER" -d '{
+  "reason": "Checked against the booking"
 }'
 ```
 
