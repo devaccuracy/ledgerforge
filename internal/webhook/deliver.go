@@ -65,6 +65,11 @@ type message struct {
 	Data       json.RawMessage `json:"data"`
 }
 
+// closeInterrupted has the number in its text, because only then does it match the condition of
+// the index deliveries_interrupted, which makes it independent of the backlog.
+var closeInterrupted = fmt.Sprintf(`UPDATE lf.webhook_deliveries SET status = 'failed', last_error = 'the last attempt was interrupted'
+	WHERE status = 'pending' AND attempts >= %d AND next_attempt_at <= now()`, maxAttempts)
+
 // DeliverDue sends due deliveries of every workspace, at most limit at a time, and returns
 // how many attempts it made. While it waits for slow endpoints it keeps serving the others,
 // for up to maxAttemptTime, so the count can exceed limit. No workspace holds more than a
@@ -76,8 +81,7 @@ func (s *Service) DeliverDue(ctx context.Context, limit int) (int, error) {
 	}
 	limit = min(limit, maxSize)
 	// A worker that died during the last attempt leaves a delivery with none left.
-	if _, err := s.db.Pool.Exec(ctx, `UPDATE lf.webhook_deliveries SET status = 'failed', last_error = 'the last attempt was interrupted'
-		WHERE status = 'pending' AND attempts >= $1 AND next_attempt_at <= now()`, maxAttempts); err != nil {
+	if _, err := s.db.Pool.Exec(ctx, closeInterrupted); err != nil {
 		return 0, fmt.Errorf("close interrupted deliveries: %w", err)
 	}
 
@@ -161,12 +165,13 @@ func (s *Service) claim(ctx context.Context, n, share int, busy []string, inFlig
 	err := s.db.InSystem(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			WITH due AS MATERIALIZED (
-				SELECT d.id, d.workspace_id, d.endpoint_id, d.next_attempt_at FROM lf.webhook_deliveries d
-				JOIN lf.webhook_endpoints w ON w.id = d.endpoint_id AND w.workspace_id = d.workspace_id AND w.enabled
-				JOIN lf.events e ON e.id = d.event_id AND e.workspace_id = d.workspace_id
-				WHERE d.status = 'pending' AND d.next_attempt_at <= now() AND d.attempts < $4
-				  AND d.endpoint_id <> ALL ($2) AND d.workspace_id <> ALL ($6)
-				ORDER BY d.next_attempt_at LIMIT 1000),
+				SELECT d.* FROM lf.webhook_endpoints w CROSS JOIN LATERAL (
+					SELECT d.id, d.workspace_id, d.endpoint_id, d.next_attempt_at FROM lf.webhook_deliveries d
+					JOIN lf.events e ON e.id = d.event_id AND e.workspace_id = d.workspace_id
+					WHERE d.endpoint_id = w.id AND d.workspace_id = w.workspace_id
+					  AND d.status = 'pending' AND d.next_attempt_at <= now() AND d.attempts < $4
+					ORDER BY d.next_attempt_at LIMIT $5) d
+				WHERE w.enabled AND w.id <> ALL ($2) AND w.workspace_id <> ALL ($6)),
 			by_endpoint AS (
 				SELECT *, row_number() OVER (PARTITION BY endpoint_id ORDER BY next_attempt_at, id) AS endpoint_turn FROM due),
 			fair AS MATERIALIZED (

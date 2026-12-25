@@ -287,6 +287,8 @@ CREATE TABLE lf.events (
 );
 CREATE INDEX events_unsealed ON lf.events (workspace_id, pos) WHERE seq IS NULL;
 CREATE INDEX events_recent ON lf.events (workspace_id, id DESC);
+CREATE INDEX events_by_type ON lf.events (workspace_id, type, id DESC);
+CREATE INDEX events_by_actor ON lf.events (workspace_id, actor_id, id DESC);
 CREATE INDEX events_by_subject ON lf.events (workspace_id, subject_type, subject_id, id);
 
 CREATE TABLE lf.chain_heads (
@@ -344,7 +346,11 @@ CREATE TABLE lf.webhook_deliveries (
     UNIQUE (endpoint_id, event_id),
     FOREIGN KEY (workspace_id, endpoint_id) REFERENCES lf.webhook_endpoints(workspace_id, id)
 );
-CREATE INDEX deliveries_due ON lf.webhook_deliveries (next_attempt_at) WHERE status = 'pending';
+-- By endpoint, so that the backlog of a disabled one is never read.
+CREATE INDEX deliveries_due ON lf.webhook_deliveries (endpoint_id, next_attempt_at) WHERE status = 'pending';
+CREATE INDEX deliveries_waiting ON lf.webhook_deliveries (endpoint_id, created_at) WHERE status = 'pending';
+-- Deliveries whose last attempt (maxAttempts in internal/webhook) is running or was interrupted.
+CREATE INDEX deliveries_interrupted ON lf.webhook_deliveries (next_attempt_at) WHERE status = 'pending' AND attempts >= 12;
 
 -- Fan events out to webhook endpoints inside the writing transaction (transactional outbox):
 -- an event that commits always has its deliveries, and one that rolls back never does.
