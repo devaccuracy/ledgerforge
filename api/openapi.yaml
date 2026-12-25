@@ -10,8 +10,8 @@ info:
     A double-entry ledger where AI agents are first-class actors.
 
     **Input is strict.** Unknown, duplicate or misspelt fields are refused with 400, and so are unknown,
-    repeated or invalid query parameters: a mistyped filter never returns everything. Bodies are at
-    most 1 MiB (413).
+    repeated, empty or invalid query parameters: a mistyped filter never returns everything. Only
+    `cursor` may be empty. Bodies are at most 1 MiB (413).
 
     **Amounts** are strings of minor units: `"1250"` is 12.50 USD.
 
@@ -505,19 +505,23 @@ paths:
           in: query
           schema:
             type: string
+            minLength: 1
         - name: asset
           in: query
           schema:
             type: string
+            minLength: 1
         - name: code
           in: query
           schema:
             type: string
+            minLength: 1
         - name: search
           in: query
           description: Matches name, code or ID, ignoring case.
           schema:
             type: string
+            minLength: 1
       responses:
         '200':
           description: Success
@@ -650,6 +654,7 @@ paths:
             you get the live balances, with holds.
           schema:
             type: string
+            minLength: 1
             format: date-time
       responses:
         '200':
@@ -828,24 +833,29 @@ paths:
           in: query
           schema:
             type: string
+            minLength: 1
         - name: initiated_by
           in: query
           schema:
             type: string
+            minLength: 1
         - name: search
           in: query
           description: Matches reference, description or ID.
           schema:
             type: string
+            minLength: 1
         - name: since
           in: query
           schema:
             type: string
+            minLength: 1
             format: date-time
         - name: until
           in: query
           schema:
             type: string
+            minLength: 1
             format: date-time
       responses:
         '200':
@@ -1356,10 +1366,12 @@ paths:
           in: query
           schema:
             type: string
+            minLength: 1
         - name: root_id
           in: query
           schema:
             type: string
+            minLength: 1
       responses:
         '200':
           description: Success
@@ -1828,6 +1840,7 @@ paths:
           in: query
           schema:
             type: string
+            minLength: 1
         - name: decision
           in: query
           schema:
@@ -1881,6 +1894,7 @@ paths:
           in: query
           schema:
             type: string
+            minLength: 1
       responses:
         '200':
           description: Success
@@ -2058,14 +2072,17 @@ paths:
           description: An exact type, or a prefix such as `transfer.*`.
           schema:
             type: string
+            minLength: 1
         - name: subject_id
           in: query
           schema:
             type: string
+            minLength: 1
         - name: actor_id
           in: query
           schema:
             type: string
+            minLength: 1
       responses:
         '200':
           description: Success
@@ -2522,6 +2539,7 @@ paths:
           required: true
           schema:
             type: string
+            minLength: 1
             format: date-time
         - name: to
           in: query
@@ -2529,6 +2547,7 @@ paths:
           required: true
           schema:
             type: string
+            minLength: 1
             format: date-time
       responses:
         '200':
@@ -2566,7 +2585,7 @@ paths:
           application/json:
             schema:
               type: object
-              description: A JSON-RPC 2.0 message.
+              description: One JSON-RPC 2.0 message. Batches and duplicate keys are refused.
       responses:
         '200':
           description: Success
@@ -2580,13 +2599,13 @@ paths:
         '202':
           description: A notification was accepted
         '400':
-          $ref: '#/components/responses/BadRequest'
+          $ref: '#/components/responses/McpBadRequest'
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '403':
           $ref: '#/components/responses/Forbidden'
         '413':
-          $ref: '#/components/responses/TooLarge'
+          $ref: '#/components/responses/McpTooLarge'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -2647,7 +2666,7 @@ components:
     cursor:
       name: cursor
       in: query
-      description: '`next_cursor` of the previous page.'
+      description: '`next_cursor` of the previous page. Empty means the first page.'
       schema:
         type: string
   headers:
@@ -2669,6 +2688,36 @@ components:
               details:
                 field: amount
               request_id: req_abc
+    McpBadRequest:
+      description: A JSON-RPC error for a batch, a duplicate key or malformed JSON; the usual error for wrong
+        operator headers; plain text when the MCP transport refuses the request's own headers
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: '#/components/schemas/JsonRpcError'
+              - $ref: '#/components/schemas/Error'
+          example:
+            jsonrpc: '2.0'
+            id: null
+            error:
+              code: -32600
+              message: batches are not accepted; send one JSON-RPC message in each request
+        text/plain:
+          schema:
+            type: string
+    McpTooLarge:
+      description: The body is over 1 MiB
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/JsonRpcError'
+          example:
+            jsonrpc: '2.0'
+            id: null
+            error:
+              code: -32600
+              message: the request body is too large
     Unauthenticated:
       description: No valid credential
       content:
@@ -2753,7 +2802,8 @@ components:
                 floor: '0'
               request_id: req_abc
     RateLimited:
-      description: Too many requests for this key
+      description: Too many requests for this key, counting those that were refused, or too many failed
+        authentications from this client address
       content:
         application/json:
           schema:
@@ -2901,6 +2951,30 @@ components:
               requested: '1250'
               remaining: '1000'
             request_id: req_abc
+    JsonRpcError:
+      type: object
+      description: The answer of /mcp to a message it refused before running it, so `id` is null.
+      required:
+        - jsonrpc
+        - id
+        - error
+      properties:
+        jsonrpc:
+          type: string
+          const: '2.0'
+        id:
+          type: 'null'
+        error:
+          type: object
+          required:
+            - code
+            - message
+          properties:
+            code:
+              type: integer
+              const: -32600
+            message:
+              type: string
     Me:
       type: object
       required:
@@ -4116,7 +4190,7 @@ components:
           description: Default `liability`.
         floor:
           $ref: '#/components/schemas/Amount'
-          description: Default "0".
+          description: Default "0". Null is refused; send `unbounded` as true for no floor.
         unbounded:
           type: boolean
           description: Removes the floor. Do not send it together with `floor`.
@@ -4138,8 +4212,10 @@ components:
           $ref: '#/components/schemas/AccountStatus'
         floor:
           $ref: '#/components/schemas/Amount'
+          description: Null is refused; send `unbounded` as true to remove the floor.
         unbounded:
           type: boolean
+          description: True removes the floor. Do not send it together with `floor`.
         metadata:
           type: object
           description: Merged. A null value deletes its key.
