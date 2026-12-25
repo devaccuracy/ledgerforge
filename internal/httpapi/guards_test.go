@@ -163,6 +163,12 @@ func TestSplitAddressesShareTheRateLimit(t *testing.T) {
 	if second := f.from("192.0.2.1:1", "all"); first.Code != 200 || second.Code != 429 {
 		t.Errorf("got %d and %d, want 200 and 429", first.Code, second.Code)
 	}
+	f.h = public
+	first = f.from("192.0.2.2:1", "wrong")
+	f.h = private
+	if second := f.from("192.0.2.2:1", "wrong"); first.Code != 401 || second.Code != 429 {
+		t.Errorf("failed authentication: got %d and %d, want 401 and 429", first.Code, second.Code)
+	}
 }
 
 // Behind a host's proxy every connection has the same address, so the host's header tells callers apart.

@@ -174,7 +174,6 @@ func TestServeKeepsTheOperatorPrivate(t *testing.T) {
 	get(private, "/v2/me", "wrong", "203.0.113.3", 401)
 	get(private, "/v2/me", "wrong", "203.0.113.4", 429)
 	get(public, "/v2/me", "all", "203.0.113.5", 200)
-	get(private, "/v2/me", "all", "203.0.113.5", 429) // one limit for both addresses
 }
 
 // The real server on a real database: the operator token, MCP and all three workers. While a
