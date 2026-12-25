@@ -349,13 +349,6 @@ var stages = map[string]int{
 	store.EventTransferExpired: stageFinal, store.EventTransferFailed: stageFinal,
 }
 
-func (t transferFacts) captured() (sum domain.Amount) {
-	for _, l := range t.Legs {
-		sum = sum.Add(l.Captured)
-	}
-	return sum
-}
-
 // transferRows is what the tables hold about one transfer.
 type transferRows struct {
 	transferFacts
