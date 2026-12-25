@@ -9,9 +9,11 @@ credentials or sensitive financial data in public issues.
 | Version | Security support |
 | --- | --- |
 | 2.0.x | Supported. |
-| 1.1.x | Security fixes while users move to 2.0. |
 | `main` | Reports accepted; development builds have no stability commitment. |
-| Earlier releases | Not supported. |
+| 1.x and earlier | Not supported. No more fixes, including security fixes. |
+
+Version 1 is no longer developed. If you still run it, plan your move: see
+[Moving from v1](docs/migrating-from-v1.md).
 
 When a new minor or major release line ships, this table will name the lines
 that receive fixes.

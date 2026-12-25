@@ -3,18 +3,25 @@
 Version 2 is a new engine with a new API and schema. It does not upgrade a v1 database in place: it copies the
 history into a new v2 workspace and checks that every account matches.
 
-This repository contained version 1 until version 2.0.0 replaced it. Your v1 deployment is not affected until you switch,
-and nothing in v2 changes a v1 database. The code that calls v1 has to be adapted, because the API is different. If
-you depend on a feature listed as not part of v2.0 below, there is no replacement for it in v2 yet.
+This repository contained version 1 until version 2.0.0 replaced it. Version 1 is no longer developed and gets no more
+fixes, including security fixes. Your v1 deployment keeps working until you switch, and nothing in v2 changes a v1
+database. The v1 releases and container image are no longer published, so keep your own copy of the program or image
+until you have moved.
+
+The code that calls v1 has to be adapted, because the API is different. Version 2 does not have reconciliation,
+identities and tokenization, balance monitors or full-text search. If you need one of them, write to
+[support@ledgerforge.io](mailto:support@ledgerforge.io) before you move.
 
 ## Before you start
 
 1. Stop sending new transactions to v1 and let its workers finish. The import refuses to run while anything is queued
    or scheduled.
-2. Run `ledgerforge verify` in v1 and resolve what it reports.
+2. Run `ledgerforge verify` with your installed copy of v1, and resolve what it reports.
 3. Back up the v1 database. The import only reads it.
 
 ## Import
+
+Both versions name their program `ledgerforge`. Use the one from v2 here:
 
 ```sh
 export LF_DATABASE_URL='postgres://...'      # the new, empty v2 database

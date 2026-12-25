@@ -31,9 +31,11 @@ agent ── POST /v2/transfers ──▶ policy ──▶ allowed            po
 ```
 
 > **Coming from version 1?** Version 2 is a new engine with a new API and database schema, not an upgrade in place.
-> `ledgerforge import-v1` copies the ledger data into a new database. Reconciliation, identities and tokenization,
-> balance monitors and full-text search are not part of version 2. Read [Moving from v1](docs/migrating-from-v1.md)
-> before you switch.
+> `ledgerforge import-v1` copies the ledger data into a new database. Version 1 is no longer developed and gets no more
+> fixes, but the copy you run keeps working. Version 2 does not have reconciliation, identities and tokenization,
+> balance monitors or full-text search. If you need one of them, write to
+> [support@ledgerforge.io](mailto:support@ledgerforge.io) before you move. Read
+> [Moving from v1](docs/migrating-from-v1.md) before you switch.
 
 ## Try it
 
