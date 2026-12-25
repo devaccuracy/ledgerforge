@@ -2,7 +2,6 @@ package policy
 
 import (
 	"context"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -16,29 +15,10 @@ type scales map[string]int
 // money writes an amount for a reader: 3000000 with scale 2 is "30,000.00 USD".
 func (s scales) money(amount domain.Amount, asset string) string {
 	scale, known := s[asset]
-	digits, negative := strings.CutPrefix(amount.String(), "-")
-	fraction := ""
-	if known && scale > 0 {
-		if missing := scale + 1 - len(digits); missing > 0 {
-			digits = strings.Repeat("0", missing) + digits
-		}
-		digits, fraction = digits[:len(digits)-scale], "."+digits[len(digits)-scale:]
-	}
-	var b strings.Builder
-	if negative {
-		b.WriteByte('-')
-	}
-	for i, c := range digits {
-		if i > 0 && (len(digits)-i)%3 == 0 {
-			b.WriteByte(',')
-		}
-		b.WriteRune(c)
-	}
-	b.WriteString(fraction)
 	if !known {
-		b.WriteString(" minor units of")
+		return amount.Display(0, "minor units of "+asset)
 	}
-	return b.String() + " " + asset
+	return amount.Display(scale, asset)
 }
 
 func loadScales(ctx context.Context, q domain.Querier, ws string, assets []string) (scales, error) {

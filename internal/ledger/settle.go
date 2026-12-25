@@ -156,7 +156,7 @@ func splitCapture(ctx context.Context, tx pgx.Tx, workspaceID string, t domain.T
 				return nil, nil, err
 			}
 			return nil, nil, domain.E(http.StatusUnprocessableEntity, domain.CodeCaptureExceedsHold,
-				"leg %d has %s held, less than the %s requested", i, formatAmount(open[i], scale, asset), formatAmount(capture[i], scale, asset)).
+				"leg %d has %s held, less than the %s requested", i, open[i].Display(scale, asset), capture[i].Display(scale, asset)).
 				With("leg", i).With("held", open[i].String()).With("requested", capture[i].String())
 		}
 	}
@@ -368,6 +368,11 @@ func decidedAt(t domain.Transfer, now time.Time) time.Time {
 		return t.EffectiveAt
 	}
 	return now
+}
+
+func assetScale(ctx context.Context, tx pgx.Tx, workspaceID, asset string) (scale int, err error) {
+	err = tx.QueryRow(ctx, `SELECT scale FROM lf.assets WHERE workspace_id = $1 AND code = $2`, workspaceID, asset).Scan(&scale)
+	return scale, err
 }
 
 // legNumbers returns the stored number of each leg. They are 0, 1, 2 and so on, except in a

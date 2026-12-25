@@ -61,6 +61,30 @@ func (a Amount) Sign() int           { return a.big().Sign() }
 func (a Amount) IsZero() bool        { return a.Sign() == 0 }
 func (a Amount) String() string      { return a.big().String() }
 
+// Display writes minor units for people and models: 3000000 with scale 2 is "30,000.00 USD".
+// Use it in messages only; details and API fields keep exact minor units.
+func (a Amount) Display(scale int, asset string) string {
+	digits, negative := strings.CutPrefix(a.String(), "-")
+	fraction := ""
+	if scale > 0 {
+		if missing := scale + 1 - len(digits); missing > 0 {
+			digits = strings.Repeat("0", missing) + digits
+		}
+		digits, fraction = digits[:len(digits)-scale], "."+digits[len(digits)-scale:]
+	}
+	var b strings.Builder
+	if negative {
+		b.WriteByte('-')
+	}
+	for i, c := range digits {
+		if i > 0 && (len(digits)-i)%3 == 0 {
+			b.WriteByte(',')
+		}
+		b.WriteRune(c)
+	}
+	return b.String() + fraction + " " + asset
+}
+
 // Min returns the smaller of a and b.
 func (a Amount) Min(b Amount) Amount {
 	if a.Cmp(b) <= 0 {

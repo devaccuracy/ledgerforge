@@ -126,8 +126,8 @@ func (b *book) debitLegs(t *domain.Transfer, legNos []int, bucket string, at tim
 			available := before[p.id]
 			return domain.E(http.StatusUnprocessableEntity, domain.CodeInsufficientFunds,
 				"account %s has %s available, and this transfer takes %s, which would leave less than its floor of %s", p.id,
-				formatAmount(available, p.scale, p.asset), formatAmount(available.Sub(p.counter.Available), p.scale, p.asset),
-				formatAmount(*p.floor, p.scale, p.asset)).
+				available.Display(p.scale, p.asset), available.Sub(p.counter.Available).Display(p.scale, p.asset),
+				p.floor.Display(p.scale, p.asset)).
 				With("account_id", p.id).
 				With("available", available.String()).
 				With("requested", available.Sub(p.counter.Available).String()).

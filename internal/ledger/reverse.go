@@ -122,7 +122,7 @@ func fillReversal(ctx context.Context, tx pgx.Tx, workspaceID string, d *draft, 
 				return err
 			}
 			return domain.E(http.StatusUnprocessableEntity, domain.CodeReversalExceedsPosted,
-				"leg %d has %s left to reverse, less than the %s requested", i, formatAmount(left[i], scale, l.Asset), formatAmount(requested[i], scale, l.Asset)).
+				"leg %d has %s left to reverse, less than the %s requested", i, left[i].Display(scale, l.Asset), requested[i].Display(scale, l.Asset)).
 				With("leg", i).With("remaining", left[i].String()).With("requested", requested[i].String())
 		}
 		if requested[i].Sign() > 0 {
