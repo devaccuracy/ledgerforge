@@ -96,6 +96,7 @@ const (
 	EventWorkspaceResumed  = "workspace.resumed"
 	EventWebhookCreated    = "webhook.created"
 	EventWebhookUpdated    = "webhook.updated"
+	EventSigningStarted    = "audit.signing_started" // payload: key_id, unsigned_to_seq
 )
 
 // Append journals an event in the caller's transaction, so an event exists exactly when the

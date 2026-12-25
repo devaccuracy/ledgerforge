@@ -272,13 +272,16 @@ CREATE TABLE lf.events (
     actor_id     text NOT NULL,
     payload      json NOT NULL,
     occurred_at  timestamptz NOT NULL,
+    -- Order of writing. Changes to one row wait for each other, so theirs is the order in which
+    -- they happened, whatever the clocks of the servers say. Events are sealed in this order.
+    pos          bigint GENERATED ALWAYS AS IDENTITY,
     seq          bigint,
     prev_hash    bytea,
     hash         bytea,
     UNIQUE (workspace_id, seq),
     CHECK ((seq IS NULL) = (hash IS NULL) AND (seq IS NULL) = (prev_hash IS NULL))
 );
-CREATE INDEX events_unsealed ON lf.events (workspace_id, id) WHERE seq IS NULL;
+CREATE INDEX events_unsealed ON lf.events (workspace_id, pos) WHERE seq IS NULL;
 CREATE INDEX events_recent ON lf.events (workspace_id, id DESC);
 CREATE INDEX events_by_subject ON lf.events (workspace_id, subject_type, subject_id, id);
 
@@ -286,6 +289,13 @@ CREATE TABLE lf.chain_heads (
     workspace_id text PRIMARY KEY REFERENCES lf.workspaces(id),
     seq          bigint NOT NULL,
     hash         bytea NOT NULL
+);
+
+-- Workspaces whose chain a running sealer found changed, so that every server can report it.
+CREATE TABLE lf.sealing_stops (
+    workspace_id text PRIMARY KEY REFERENCES lf.workspaces(id),
+    problem      text NOT NULL,
+    stopped_at   timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE TABLE lf.checkpoints (
@@ -361,9 +371,9 @@ CREATE TRIGGER events_no_delete BEFORE DELETE ON lf.events
 CREATE FUNCTION lf.guard_event_update() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF OLD.seq IS NOT NULL
-       OR (NEW.id, NEW.workspace_id, NEW.type, NEW.subject_type, NEW.subject_id, NEW.actor_id, NEW.payload::text, NEW.occurred_at)
+       OR (NEW.id, NEW.workspace_id, NEW.type, NEW.subject_type, NEW.subject_id, NEW.actor_id, NEW.payload::text, NEW.occurred_at, NEW.pos)
           IS DISTINCT FROM
-          (OLD.id, OLD.workspace_id, OLD.type, OLD.subject_type, OLD.subject_id, OLD.actor_id, OLD.payload::text, OLD.occurred_at)
+          (OLD.id, OLD.workspace_id, OLD.type, OLD.subject_type, OLD.subject_id, OLD.actor_id, OLD.payload::text, OLD.occurred_at, OLD.pos)
     THEN
         RAISE EXCEPTION 'events may only be sealed once and never edited'
             USING ERRCODE = 'integrity_constraint_violation';
@@ -419,8 +429,8 @@ GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA lf TO lf_tenant;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA lf TO lf_tenant;
 GRANT DELETE ON lf.policies TO lf_tenant;
 REVOKE INSERT ON lf.workspaces FROM lf_tenant;
-REVOKE UPDATE ON lf.entries, lf.captures, lf.checkpoints, lf.chain_heads FROM lf_tenant;
-REVOKE INSERT ON lf.checkpoints, lf.chain_heads FROM lf_tenant;
+REVOKE UPDATE ON lf.entries, lf.captures, lf.checkpoints, lf.chain_heads, lf.sealing_stops FROM lf_tenant;
+REVOKE INSERT ON lf.checkpoints, lf.chain_heads, lf.sealing_stops FROM lf_tenant;
 -- Only the sealer, which does not run as lf_tenant, may set seq, prev_hash and hash.
 REVOKE INSERT, UPDATE ON lf.events FROM lf_tenant;
 GRANT INSERT (id, workspace_id, type, subject_type, subject_id, actor_id, payload, occurred_at) ON lf.events TO lf_tenant;
