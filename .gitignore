@@ -1,0 +1,10 @@
+/bin/
+/dist/
+/coverage*
+.env
+.env.*
+!.env.example
+node_modules/
+__pycache__/
+*.egg-info/
+.venv/

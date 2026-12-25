@@ -1,0 +1,235 @@
+# LedgerForge v2 specification
+
+LedgerForge is a double-entry ledger where AI agents are first-class actors. This document
+defines behaviour. The Go contracts in `internal/domain` define names and shapes, and the
+schema in `internal/store/migrations` defines storage. If they disagree, fix the disagreement.
+
+## Principles
+
+1. **PostgreSQL decides.** Balances, budgets, approvals and idempotency are settled inside one
+   database transaction. There is no queue, cache or lock service to disagree with it.
+2. **Agents are denied by default.** An agent with no policy on its delegation path cannot
+   move money.
+3. **Unbalanced transfers cannot be expressed.** A leg is one debit and one equal credit.
+4. **History is appended, never edited.** Corrections are new transfers.
+5. **Every refusal explains itself:** which rule, whose rule, the limit, what is used, what is left.
+
+## Money
+
+- Amounts are integers in minor units, sent as JSON strings: `"1250"` is 12.50 USD.
+  JSON numbers are rejected. At most 36 digits. Transfer amounts are greater than zero.
+- An asset has a code and a scale (decimal places) per workspace. Scale never changes once set.
+- An account has one asset. A leg's asset must match both of its accounts (`asset_mismatch`).
+  Currency exchange is modelled as two legs through exchange accounts.
+
+## Accounts
+
+`balance = posted_credits - posted_debits`; `available = balance - held_debits`.
+
+- A debit (posted or held) must leave `available >= floor`, else `insufficient_funds` (422) with
+  details `account_id`, `available`, `requested`, `floor`. Floor defaults to 0; null is unbounded.
+- Incoming held funds (`held_credits`) are never available.
+- With several legs, the check applies to each account's net position after the whole transfer.
+- A frozen account accepts no new debits or credits, but existing holds may be released.
+  Only an account whose four counters net to zero, with nothing held, can be closed.
+- Lowering `available` through a floor change is allowed; it only affects later debits.
+
+## Transfers
+
+| Status | Meaning | Next |
+| --- | --- | --- |
+| `scheduled` | Will execute at `execute_at`. Nothing is reserved. | posted, held, awaiting_approval, failed, released |
+| `awaiting_approval` | Funds are reserved until an independent decision. | posted, held, rejected, expired, released |
+| `held` | Funds are reserved. | posted, released, expired |
+| `posted` | Some or all funds moved. | final |
+| `released`, `rejected`, `expired`, `failed` | No funds moved. | final |
+
+- **Entries.** Posting writes a `posted` debit and credit per leg. Holding writes `held` ones.
+  Capturing writes negative `held` entries and positive `posted` ones. Releasing writes
+  negative `held` entries. Account counters change by exactly the same amounts in the same
+  transaction, and `version` increases by one per changed account.
+- **Idempotency.** `reference` is unique per workspace. Repeating it with identical details
+  returns the original transfer. Different details give `reference_conflict` (409). The
+  fingerprint covers kind, mode, legs, reversed transfer, execute_at, expires_at and the
+  initiating principal; it excludes description, metadata, intent and effective_at.
+  Refused and failed requests do not consume the reference, except a scheduled transfer
+  that failed at execution. Two simultaneous requests with one reference must yield one
+  transfer, and both callers get it.
+- **Capture** may be partial. The remainder is released unless `keep_open`. A final capture of
+  any amount ends as `posted`; `legs[].captured` holds the true amounts. Over-capturing gives
+  `capture_exceeds_hold` (422).
+- **Reversal** is a new transfer with source and destination swapped, linked by `reverses_id`,
+  and is subject to the caller's policy. The total reversed per leg cannot exceed what was
+  captured (`reversal_exceeds_posted`, 422). Reversals cannot be reversed. A reversal may take
+  the original destination below its floor only if that account's floor allows it.
+- **Expiry.** A hold past `expires_at` is released by the worker and cannot be captured, even
+  if the worker has not run yet.
+- **Scheduled transfers** are admitted by policy at execution, under the policy in force then.
+- **Batch** is one database transaction. One failure rolls back everything, and the error's
+  details carry `index`. Policy denials in a batch are still recorded.
+- Transactions follow the lock order in `internal/domain/ports.go`.
+
+## Principals, scopes and keys
+
+- Kinds: `agent`, `service`, `human`. Delegation is a tree of at most 8 levels, fixed at creation.
+- A caller with `agents:delegate` creates children under itself only. `agents:manage` creates
+  roots or children of anyone. Child scopes must be a subset of the parent's
+  (`scope_exceeds_parent`). `*` never includes `agents:manage` or `approvals:decide`.
+  A caller cannot grant scopes it does not hold, unless it is an operator.
+- Keys look like `lfk_<26 char id>_<43 char secret>`. Only a SHA-256 hash of the secret is
+  stored; it has 256 random bits, so a slow hash adds nothing. Compare in constant time.
+  Status, expiry and revocation are read from PostgreSQL on every request. A revoked
+  ancestor disables all descendants. `last_used_at` is updated at most once a minute.
+- Principals without `agents:read` can still read themselves and their own descendants,
+  policies, budgets and approvals.
+
+## Policy
+
+A policy is an allowlist document attached to a principal. The **effective** policy is the
+intersection along the path to the root: every ancestor must allow the transfer.
+
+Evaluation order, which fixes the reported reason. The first failure wins, and within one
+step the ancestor nearest the root is reported:
+
+1. workspace halted: `policy_workspace_halted`
+2. any principal on the path frozen: `policy_frozen`
+3. an agent with no policy on its path, or any `deny_all`: `policy_denied`
+4. `require_intent` without a rationale: `policy_intent_required`
+5. no rule for the asset: `policy_asset_not_allowed`
+6. account or ledger not in a non-empty allowlist: `policy_account_not_allowed`. Account and
+   ledger lists for one side are alternatives: a leg passes if either list contains it.
+7. total over `max_transfer`: `policy_max_transfer_exceeded`
+8. hourly, daily, lifetime: `policy_hourly_limit_exceeded`, `policy_daily_limit_exceeded`,
+   `policy_lifetime_limit_exceeded`
+9. transfer count: `policy_velocity_exceeded`
+10. total over `approval_above`: `approval_required`
+
+- Totals are per asset over all legs of one transfer, so splitting gains nothing. One transfer
+  counts once for velocity.
+- Services and humans with no policy on their path are unrestricted, within their scopes.
+- Windows are UTC clock hours and days. Usage is charged to **every principal on the path**, so
+  children share their ancestors' budgets. Two concurrent transfers cannot both take the last
+  of a budget.
+- Released funds return to the windows they were charged to, for all ancestors. Reversals never
+  give budget back.
+- Refusal details: `principal_id` (whose rule), `rule`, `asset`, `limit`, `used`, `requested`,
+  `remaining`. Amounts are strings.
+- A child policy may only narrow: every limit at most its parent's effective limit, every list
+  a subset, no new asset. Otherwise `policy_exceeds_parent` (422) naming the field. Tightening a
+  parent later is always allowed, because evaluation intersects anyway.
+- `approval_ttl_seconds` defaults to 86400 and is capped at 30 days. The smallest on the path applies.
+
+### Approvals
+
+- Above the threshold, funds are reserved, the transfer is `awaiting_approval`, and a pending
+  approval is created, all in one transaction.
+- The decider needs `approvals:decide` and must be outside the requester's delegation tree
+  (different `root_id`), else `policy_self_approval`. An operator token may decide.
+- Approving re-checks steps 1, 2, 3, 5, 6 and 7 against the policy in force now, without charging
+  again. If it no longer passes, the decision fails with that policy code and stays pending.
+- Repeating the same decision by the same actor returns the same result. A different decision
+  after one was made gives `invalid_state` (409).
+- Deadlines are enforced at decision time, not only by the worker.
+- An agent's intent is its own claim. Interfaces must label it "stated by the agent, not verified".
+
+### Freeze and halt
+
+- Freezing a principal immediately blocks new transfers, captures and approvals for it and its
+  descendants. **Open holds stay reserved** and may be released, but not captured, until it is
+  unfrozen. Nobody can unfreeze themselves, or a freeze set by an ancestor or operator.
+- Freezing needs `agents:manage`, or `agents:delegate` over one's own descendants. An agent may
+  also freeze itself.
+- Halting stops the whole workspace in the same way, for every caller except releases and reads.
+- LedgerForge cannot recall money already sent on an external payment rail.
+
+## Audit
+
+- Every state change appends an event in the same transaction (`store.Append`).
+- The sealer gives each event the next `seq` in its workspace's chain. Order is sealing order.
+- **Event hash:** SHA-256 over, in order, each field as an 8-byte big-endian length then its bytes:
+  `ledgerforge.event.v1`, workspace_id, seq (decimal), prev_hash (32 raw bytes, zero for seq 1),
+  event id, type, subject_type, subject_id, actor_id, occurred_at (RFC 3339 UTC, exactly six
+  fractional digits, `Z`), payload bytes exactly as stored.
+- **Checkpoint:** one per sealed batch per workspace. Merkle leaf = SHA-256(0x00 || event hash);
+  node = SHA-256(0x01 || left || right); an odd node moves up unchanged. If a signing key is
+  configured, the checkpoint is signed with Ed25519 over the same length-prefixed encoding of
+  `ledgerforge.checkpoint.v1`, workspace_id, from_seq, to_seq, merkle_root, head_hash, created_at.
+- **Receipt:** an event, its Merkle path and its checkpoint. Anyone can verify it offline.
+- **Verify** replays all entries against counters; checks that posted debits equal posted credits
+  per asset, that each transfer's status, legs and entries agree, and that approvals and
+  admissions match; then recomputes every hash, root and signature. An anchor file is a list of
+  previously exported checkpoints; any difference is a finding.
+- Say **tamper-evident**, never tamper-proof. Without an external anchor, someone who can rewrite
+  the whole database can also rewrite the chain. The docs must say so.
+
+## Webhooks
+
+- Deliveries are created by a database trigger with the event, so none are lost.
+- Body: `{"id","type","subject_id","actor_id","occurred_at","data"}`. Header
+  `LedgerForge-Signature: t=<unix>,v1=<hex HMAC-SHA256 of "<t>.<body>">`. Secrets start `whsec_`.
+- Retry with exponential backoff and jitter, 12 attempts over about 24 hours, then `failed`.
+  A crash mid-delivery may deliver twice; receivers deduplicate on `id`.
+- Private, loopback, link-local and metadata addresses are refused at dial time, and redirects
+  are not followed, unless `LF_WEBHOOK_ALLOW_PRIVATE=true`.
+
+## HTTP API
+
+Base path `/v2`. `Authorization: Bearer <key>`. Request bodies are at most 1 MiB, and unknown
+fields are rejected. Lists take `limit` and `cursor` and return `{"data":[],"next_cursor":""}`.
+
+Errors are `{"error":{"code","message","details","request_id"}}`. Status: 400 malformed, 401, 403
+scopes and policy, 404, 409 conflicts and wrong state, 422 funds and limits on holds, 429, 500.
+
+| Method and path | Scope | Service call |
+| --- | --- | --- |
+| GET /healthz, GET /readyz | none | readyz checks the database |
+| GET /v2/me | any | the principal, its effective policy and budgets |
+| GET /v2/workspace; POST /v2/workspace/halt, /resume | any; agents:manage | halt body `{"reason"}` |
+| GET /v2/assets; PUT /v2/assets/{code} | ledger:read; ledger:write | body `{"scale"}` |
+| POST, GET /v2/ledgers; GET /v2/ledgers/{id} | ledger:write / ledger:read | |
+| POST, GET /v2/accounts; GET, PATCH /v2/accounts/{id} | ledger:write / ledger:read | `{id}` may be `@code` |
+| GET /v2/accounts/{id}/balances?at= ; GET /v2/accounts/{id}/entries | ledger:read | |
+| POST, GET /v2/transfers; GET /v2/transfers/{id} | transfers:write / transfers:read | 201 new, 200 replayed with `Idempotent-Replayed: true`, 202 awaiting approval |
+| POST /v2/transfers/preview; POST /v2/transfers/batch | transfers:write | batch body `{"transfers":[]}` |
+| POST /v2/transfers/{id}/capture, /release, /reverse, /reverse/preview | transfers:write | |
+| GET /v2/transfers/{id}/receipts | audit:read | |
+| POST, GET /v2/agents; GET /v2/agents/{id} | agents:delegate or agents:manage / agents:read | all principal kinds |
+| POST /v2/agents/{id}/freeze, /unfreeze, /revoke | see Freeze | |
+| POST, GET /v2/agents/{id}/keys; DELETE /v2/keys/{id} | agents:manage, or own descendants | |
+| GET, PUT, DELETE /v2/agents/{id}/policy; GET /v2/agents/{id}/effective-policy | agents:manage, or own descendants to write | |
+| GET /v2/admissions | agents:read | includes refusals |
+| GET /v2/approvals; GET /v2/approvals/{id} | approvals:read | includes the transfer |
+| POST /v2/approvals/{id}/approve, /reject | approvals:decide | body `{"reason"}` |
+| GET /v2/events; GET /v2/audit/status; GET /v2/audit/checkpoints | audit:read | |
+| POST /v2/audit/verify | audit:read | body `{"anchor":[]}` optional |
+| POST, GET /v2/webhooks; PATCH /v2/webhooks/{id}; GET /v2/webhooks/{id}/deliveries; POST /v2/webhook-deliveries/{id}/redeliver | webhooks:manage | |
+| POST, GET /v2/operator/workspaces; GET /v2/operator/workspaces/{id}/usage?from=&to= | operator | |
+| POST /mcp | per tool | Streamable HTTP MCP |
+
+**Operator access.** The token from `LF_OPERATOR_TOKEN` (at least 32 characters) authenticates as
+an operator. It chooses a workspace with `LedgerForge-Workspace: <id>`, and acts for a person with
+`LedgerForge-Act-As: <base64url JSON {"id","name","scopes"}>`, which becomes `ActAsHuman`. Both
+headers are rejected with 403 for any other credential. This is how Cloud records which human
+approved a payment.
+
+## MCP
+
+Same credential, scopes and policy as HTTP, by calling the same services. Read tools: whoami with
+remaining budget, find accounts, get account, list and get transfers, explain a transfer (its legs,
+policy decision, approval and events), list approvals, audit status. Write tools appear only with
+`transfers:write`: preview, create, capture, release, reverse. Creating **requires** a rationale.
+Every refusal returns the code, message and details, plus a sentence on what the agent can do next.
+There is no approve tool: an agent must not be able to approve.
+
+## Configuration
+
+Environment only: `LF_DATABASE_URL` (required), `LF_LISTEN` (`:8420`), `LF_OPERATOR_TOKEN`,
+`LF_SIGNING_KEY` (base64 Ed25519 seed), `LF_MAX_CONNS`, `LF_LOG_LEVEL`, `LF_MCP_ENABLED` (`true`),
+`LF_WEBHOOK_ALLOW_PRIVATE`, `LF_RATE_LIMIT_RPS`. `ledgerforge serve` migrates, serves HTTP and runs
+the workers. `--no-workers` and `ledgerforge worker` split them.
+
+## CLI
+
+`serve`, `worker`, `migrate`, `workspace create`, `agent create` (prints a key), `verify`
+(exit 0 clean, 1 findings, 2 could not run, 3 pending only), `audit export`, `receipt verify <file>`
+(offline), `import-v1`, `demo` (seeds a realistic workspace), `version`.
