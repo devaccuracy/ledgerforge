@@ -62,7 +62,8 @@ decision was right.
 
 ## Your job
 
-- Run the API behind TLS, and keep PostgreSQL and the operator token private.
+- Run the API behind TLS, and keep PostgreSQL and the operator token private. If the API is on the internet, set
+  `LF_OPERATOR_LISTEN` to a private address: the public one then refuses the operator token, even if it leaks.
 - Export checkpoints on a schedule, at least daily, and store them under separate control.
 - Set `LF_SIGNING_KEY` if others will check your receipts, and keep a copy of it outside the database's backups.
 - Give each agent its own key. Give approval to people or services that agents cannot reach.

@@ -364,6 +364,9 @@ There is no approve tool: an agent must not be able to approve.
 ## Configuration
 
 Environment only: `LF_DATABASE_URL` (required), `LF_LISTEN` (`:8420`), `LF_OPERATOR_TOKEN`,
+`LF_OPERATOR_LISTEN` (a second, private address: when set, the operator token works only there, and `LF_LISTEN`
+refuses it like an unknown key), `LF_CLIENT_IP_HEADER` (a header in which the host itself puts the caller's address,
+for the limit on failed authentication; only where callers can't reach the server directly),
 `LF_SIGNING_KEY` (base64 Ed25519 seed), `LF_TRUSTED_KEYS` (comma-separated base64 Ed25519 public keys
 that `verify` and `receipt verify` also accept, such as keys retired by rotation), `LF_MAX_CONNS` (at least 2),
 `LF_LOG_LEVEL`, `LF_MCP_ENABLED` (`true`), `LF_WEBHOOK_ALLOW_PRIVATE`, `LF_RATE_LIMIT_RPS` (per API key,

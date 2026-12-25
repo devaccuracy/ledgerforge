@@ -42,7 +42,10 @@ type Options struct {
 	// RateLimit is requests per second for each API key, with bursts of twice that. Failed
 	// authentication has the same limit per client address. 0 disables both.
 	RateLimit float64
-	Logger    *slog.Logger
+	// ClientIPHeader names a header in which the host itself puts the caller's address, such as
+	// cf-connecting-ip. Empty means the address of the connection.
+	ClientIPHeader string
+	Logger         *slog.Logger
 	// Timeout bounds an ordinary request; 0 means 15 seconds. Slow routes have their own limit.
 	Timeout time.Duration
 	// MCP, if set, serves /mcp for authenticated callers, who are available from ActorFrom.
@@ -61,7 +64,21 @@ type server struct {
 }
 
 // New returns the complete HTTP API.
-func New(o Options) http.Handler {
+func New(o Options) http.Handler { return build(o) }
+
+// NewSplit returns the API twice: public does not know the operator token, so that it is refused
+// like any unknown key, and private is complete. They share rate limits and request counts.
+func NewSplit(o Options) (public, private http.Handler) {
+	full := build(o)
+	o.OperatorToken = ""
+	pub := build(o)
+	pub.limiter, pub.failures, pub.known, pub.stats = full.limiter, full.failures, full.known, full.stats
+	// Callers of the private address do not come through the host's proxy, so a header proves nothing.
+	full.ClientIPHeader = ""
+	return pub, full
+}
+
+func build(o Options) *server {
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.DiscardHandler)
 	}

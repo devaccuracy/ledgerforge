@@ -3,7 +3,9 @@ package httpapi
 import (
 	"crypto/sha256"
 	"math"
+	"net/http"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 )
@@ -120,14 +122,34 @@ func (s *keySet) remove(secret string) {
 	delete(s.keys, h)
 }
 
-// clientAddress is the address of the connection. X-Forwarded-For is ignored, because anyone
-// can send it. An IPv6 client usually controls a whole /64, so that counts as one address.
+// clientAddress is the address in ClientIPHeader if that is set, else of the connection.
+// X-Forwarded-For is ignored, because anyone can send it.
+func (s *server) clientAddress(r *http.Request) string {
+	if s.ClientIPHeader == "" {
+		return clientAddress(r.RemoteAddr)
+	}
+	values := r.Header.Values(s.ClientIPHeader)
+	if len(values) != 1 {
+		return "unknown"
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(values[0]))
+	if err != nil {
+		return "unknown"
+	}
+	return network(addr)
+}
+
 func clientAddress(remote string) string {
 	ap, err := netip.ParseAddrPort(remote)
 	if err != nil {
 		return "unknown"
 	}
-	addr := ap.Addr().Unmap().WithZone("")
+	return network(ap.Addr())
+}
+
+// network is what counts as one caller. An IPv6 client usually controls a whole /64.
+func network(addr netip.Addr) string {
+	addr = addr.Unmap().WithZone("")
 	if addr.Is6() {
 		if p, err := addr.Prefix(64); err == nil {
 			return p.String()

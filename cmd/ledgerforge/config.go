@@ -16,6 +16,8 @@ import (
 type config struct {
 	databaseURL         string
 	listen              string
+	operatorListen      string
+	clientIPHeader      string
 	operatorToken       string
 	signingKey          string
 	trustedKeys         []string // base64 Ed25519 public keys
@@ -26,7 +28,7 @@ type config struct {
 	rateLimit           float64
 }
 
-var knownVariables = []string{"LF_DATABASE_URL", "LF_LISTEN", "LF_OPERATOR_TOKEN", "LF_SIGNING_KEY", "LF_TRUSTED_KEYS", "LF_MAX_CONNS",
+var knownVariables = []string{"LF_DATABASE_URL", "LF_LISTEN", "LF_OPERATOR_LISTEN", "LF_CLIENT_IP_HEADER", "LF_OPERATOR_TOKEN", "LF_SIGNING_KEY", "LF_TRUSTED_KEYS", "LF_MAX_CONNS",
 	"LF_LOG_LEVEL", "LF_MCP_ENABLED", "LF_WEBHOOK_ALLOW_PRIVATE", "LF_RATE_LIMIT_RPS", "LF_V1_DATABASE_URL"}
 
 // unknownVariables returns the names, never the values, of LF_ variables that nothing reads.
@@ -44,12 +46,14 @@ func unknownVariables(environ []string) []string {
 
 func loadConfig(getenv func(string) string) (config, error) {
 	c := config{
-		databaseURL:   getenv("LF_DATABASE_URL"),
-		listen:        getenv("LF_LISTEN"),
-		operatorToken: getenv("LF_OPERATOR_TOKEN"),
-		signingKey:    getenv("LF_SIGNING_KEY"),
-		trustedKeys:   splitList(getenv("LF_TRUSTED_KEYS")),
-		mcpEnabled:    true,
+		databaseURL:    getenv("LF_DATABASE_URL"),
+		listen:         getenv("LF_LISTEN"),
+		operatorListen: getenv("LF_OPERATOR_LISTEN"),
+		clientIPHeader: getenv("LF_CLIENT_IP_HEADER"),
+		operatorToken:  getenv("LF_OPERATOR_TOKEN"),
+		signingKey:     getenv("LF_SIGNING_KEY"),
+		trustedKeys:    splitList(getenv("LF_TRUSTED_KEYS")),
+		mcpEnabled:     true,
 	}
 	var errs []error
 	if c.databaseURL == "" {
@@ -60,6 +64,9 @@ func loadConfig(getenv func(string) string) (config, error) {
 	}
 	if c.operatorToken != "" && len(c.operatorToken) < httpapi.MinOperatorToken {
 		errs = append(errs, fmt.Errorf("LF_OPERATOR_TOKEN must have at least %d characters", httpapi.MinOperatorToken))
+	}
+	if c.operatorListen != "" && c.operatorToken == "" {
+		errs = append(errs, errors.New("LF_OPERATOR_LISTEN needs LF_OPERATOR_TOKEN"))
 	}
 	if v := getenv("LF_MAX_CONNS"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 32)

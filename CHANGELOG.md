@@ -25,6 +25,7 @@ A new engine with a new API and database schema. Version 1 databases are importe
 - An MCP server with 13 tools at `/mcp`, under the same keys and limits as the HTTP API.
 - Signed webhooks with retries, refused for private network addresses.
 - `expected_version` when saving a policy, so that nobody overwrites a change they have not seen.
+- `LF_OPERATOR_LISTEN`, a separate private address for the operator, and `LF_CLIENT_IP_HEADER` for hosts with a proxy.
 - `/metrics` in Prometheus format, limits on every lock wait and request, and clear answers when the database is away.
 - An OpenAPI 3.1 document and SDKs for TypeScript, Python and Go.
 - `import-v1`, which copies a v1 database and compares every account, and `demo`, which fills a sample workspace.

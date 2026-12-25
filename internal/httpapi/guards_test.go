@@ -132,3 +132,50 @@ func TestBusyVerificationSaysWhenToRetry(t *testing.T) {
 		t.Errorf("Retry-After = %q", got)
 	}
 }
+
+// The address on the internet must not know the operator token at all.
+func TestThePublicAddressRefusesTheOperatorToken(t *testing.T) {
+	f := setup(t)
+	public, private := NewSplit(Options{Ledger: f.fake, Agents: f.fake, Audit: f.fake, Webhooks: f.fake, OperatorToken: operatorToken})
+	requests := [][]string{{"GET", "/v2/operator/workspaces"}, {"GET", "/metrics"}, {"GET", "/v2/ledgers", headerWorkspace, "wsp_1"},
+		{"GET", "/v2/ledgers", headerWorkspace, "wsp_1", headerActAs, actAs(`{"id":"u","name":"n","scopes":["ledger:read"]}`)}}
+	for _, r := range requests {
+		f.h = public
+		f.wantError(f.do(r[0], r[1], operatorToken, "", r[2:]...), 401, domain.CodeUnauthenticated)
+		f.h = private
+		if w := f.do(r[0], r[1], operatorToken, "", r[2:]...); w.Code != 200 {
+			t.Errorf("private %v = %d %s", r, w.Code, w.Body)
+		}
+	}
+	f.h = public
+	f.wantError(f.do("GET", "/v2/operator/workspaces", "all", ""), 403, domain.CodeForbidden)
+	if w := f.do("GET", "/v2/ledgers", "all", ""); w.Code != 200 {
+		t.Errorf("a key on the public address = %d %s", w.Code, w.Body)
+	}
+}
+
+func TestSplitAddressesShareTheRateLimit(t *testing.T) {
+	f := setup(t)
+	public, private := NewSplit(Options{Ledger: f.fake, Agents: f.fake, Audit: f.fake, Webhooks: f.fake, OperatorToken: operatorToken, RateLimit: rate})
+	f.h = public
+	first := f.from("192.0.2.1:1", "all")
+	f.h = private
+	if second := f.from("192.0.2.1:1", "all"); first.Code != 200 || second.Code != 429 {
+		t.Errorf("got %d and %d, want 200 and 429", first.Code, second.Code)
+	}
+}
+
+// Behind a host's proxy every connection has the same address, so the host's header tells callers apart.
+func TestCallersAreToldApartByTheHostsHeader(t *testing.T) {
+	const header = "Cf-Connecting-Ip"
+	f, _ := setupAgents(t, 0)
+	f.h = New(Options{Ledger: f.fake, Agents: f.fake, Audit: f.fake, Webhooks: f.fake, RateLimit: rate, ClientIPHeader: header})
+	for _, c := range []struct {
+		address string
+		want    int
+	}{{"203.0.113.1", 401}, {"203.0.113.1", 429}, {"203.0.113.2", 401}, {"2001:db8::1", 401}, {"2001:db8::2", 429}, {"nonsense", 401}, {"203.0.113.3, 1.1.1.1", 429}} {
+		if w := f.from("[::1]:9", "wrong", header, c.address, "X-Forwarded-For", "198.51.100.7"); w.Code != c.want {
+			t.Errorf("%s = %d, want %d", c.address, w.Code, c.want)
+		}
+	}
+}

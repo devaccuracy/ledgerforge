@@ -55,7 +55,7 @@ func (s *server) isOperator(token string) bool {
 func (s *server) authenticate(w http.ResponseWriter, r *http.Request, needWorkspace bool) (domain.Actor, error) {
 	token, ok := bearer(r.Header)
 	if !ok {
-		if err := charge(w, s.failures, clientAddress(r.RemoteAddr)); err != nil {
+		if err := charge(w, s.failures, s.clientAddress(r)); err != nil {
 			return domain.Actor{}, err
 		}
 		return domain.Actor{}, unauthenticated()
@@ -90,7 +90,7 @@ func (s *server) authenticateKey(w http.ResponseWriter, r *http.Request, token s
 	if s.failures == nil {
 		return s.Agents.Authenticate(r.Context(), token)
 	}
-	address, known := clientAddress(r.RemoteAddr), s.known.has(token)
+	address, known := s.clientAddress(r), s.known.has(token)
 	if !known {
 		if err := charge(w, s.failures, address); err != nil {
 			return domain.Actor{}, err

@@ -346,3 +346,41 @@ func TestWorkersFinishTheirBatch(t *testing.T) {
 		t.Error("the batch was cancelled or abandoned")
 	}
 }
+
+func TestAllServersStopTogether(t *testing.T) {
+	listen := func() net.Listener {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ln
+	}
+	a, b := listen(), listen()
+	done := make(chan error, 1)
+	go func() {
+		done <- serveAll(context.Background(), []server{{a, http.NotFoundHandler()}, {b, http.NotFoundHandler()}}, slog.New(slog.DiscardHandler), time.Second)
+	}()
+	for _, ln := range []net.Listener{a, b} {
+		resp, err := http.Get("http://" + ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	_ = a.Close() // one server fails
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("the failure was not reported")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the other server kept running")
+	}
+}
+
+func TestTheOperatorAddressNeedsAToken(t *testing.T) {
+	env := map[string]string{"LF_DATABASE_URL": "x", "LF_OPERATOR_LISTEN": ":1"}
+	if _, err := loadConfig(func(k string) string { return env[k] }); err == nil || !strings.Contains(err.Error(), "LF_OPERATOR_LISTEN") {
+		t.Errorf("got %v", err)
+	}
+}

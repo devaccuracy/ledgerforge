@@ -34,13 +34,25 @@ func (a *app) serve(ctx context.Context, args []string) error {
 	log.Info("database ready", "migrations_applied", len(applied))
 
 	o := httpapi.Options{Ledger: s.ledger, Agents: s.agents, Audit: s.audit, Webhooks: s.webhooks,
-		Ready: s.ready, Stats: s.stats, Timeout: a.requestTimeout, OperatorToken: c.operatorToken, RateLimit: c.rateLimit, Logger: log}
+		Ready: s.ready, Stats: s.stats, Timeout: a.requestTimeout, OperatorToken: c.operatorToken, RateLimit: c.rateLimit,
+		ClientIPHeader: c.clientIPHeader, Logger: log}
 	if c.mcpEnabled {
 		o.MCP = mcp.New(mcp.Options{Ledger: s.ledger, Agents: s.agents, Audit: s.audit, Actor: httpapi.ActorFrom, Logger: log, Version: versionString()})
 	}
 	ln, err := net.Listen("tcp", c.listen)
 	if err != nil {
 		return err
+	}
+	servers := []server{{ln, httpapi.New(o)}}
+	if c.operatorListen != "" {
+		private, err := net.Listen("tcp", c.operatorListen)
+		if err != nil {
+			_ = ln.Close()
+			return err
+		}
+		public, full := httpapi.NewSplit(o)
+		servers = []server{{ln, public}, {private, full}}
+		log.Info("listening for the operator", "address", private.Addr().String())
 	}
 	log.Info("listening", "address", ln.Addr().String(), "version", versionString(), "mcp", c.mcpEnabled, "workers", !*noWorkers)
 
@@ -53,11 +65,34 @@ func (a *app) serve(ctx context.Context, args []string) error {
 			runWorkers(workersCtx, log, s.jobs())
 		}
 	}()
-	err = serveHTTP(ctx, ln, httpapi.New(o), log, shutdownGrace)
+	err = serveAll(ctx, servers, log, shutdownGrace)
 	stopWorkers()
 	<-workers
 	log.Info("stopped")
 	return err
+}
+
+type server struct {
+	ln net.Listener
+	h  http.Handler
+}
+
+// serveAll serves until ctx ends or one server fails, and then stops all of them.
+func serveAll(ctx context.Context, servers []server, log *slog.Logger, grace time.Duration) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errs := make(chan error, len(servers))
+	for _, s := range servers {
+		go func() {
+			defer cancel()
+			errs <- serveHTTP(ctx, s.ln, s.h, log, grace)
+		}()
+	}
+	var all []error
+	for range servers {
+		all = append(all, <-errs)
+	}
+	return errors.Join(all...)
 }
 
 // serveHTTP serves until ctx ends, then stops accepting and waits for requests in progress.
