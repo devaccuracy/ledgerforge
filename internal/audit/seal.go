@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 
@@ -21,15 +23,45 @@ const (
 )
 
 // Seal chains unsealed events of every workspace, at most batch per transaction and
-// checkpoint, and returns how many it sealed. Workspaces take turns, so a large backlog in one
-// does not delay the rest, and a failure in one does not stop the others.
+// checkpoint, and returns how many it sealed. Workspaces take turns, and the list is read again
+// before every round, so a large backlog in one delays no other, not even one whose events
+// arrive during the call. A failure in one workspace does not stop the others.
 func (s *Service) Seal(ctx context.Context, batch int) (int, error) {
 	if batch <= 0 {
 		batch = defaultBatch
 	}
 	batch = min(batch, maxBatch)
+	total := 0
+	failed := map[string]bool{}
+	var failures []error
+	for more := true; more; {
+		more = false
+		queue, err := s.unsealed(ctx)
+		if err != nil {
+			return total, errors.Join(append(failures, err)...)
+		}
+		for _, ws := range queue {
+			if failed[ws] {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return total, errors.Join(append(failures, err)...)
+			}
+			n, err := s.sealBatch(ctx, ws, batch)
+			total += n
+			if err != nil {
+				failed[ws] = true
+				failures = append(failures, fmt.Errorf("seal workspace %s: %w", ws, err))
+			}
+			more = more || n == batch
+		}
+	}
+	return total, errors.Join(failures...)
+}
 
-	// Jumps from workspace to workspace in the partial index instead of reading the backlog.
+// unsealed lists the workspaces with unsealed events. It jumps from one to the next in the
+// partial index instead of reading the backlog.
+func (s *Service) unsealed(ctx context.Context) ([]string, error) {
 	rows, err := s.db.Pool.Query(ctx, `WITH RECURSIVE w AS (
 			(SELECT workspace_id FROM lf.events WHERE seq IS NULL ORDER BY workspace_id LIMIT 1)
 			UNION ALL
@@ -37,39 +69,107 @@ func (s *Service) Seal(ctx context.Context, batch int) (int, error) {
 			        ORDER BY e.workspace_id LIMIT 1) FROM w WHERE w.workspace_id IS NOT NULL)
 		SELECT workspace_id FROM w WHERE workspace_id IS NOT NULL`)
 	if err != nil {
-		return 0, fmt.Errorf("find unsealed events: %w", err)
+		return nil, fmt.Errorf("find unsealed events: %w", err)
 	}
 	queue, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
-		return 0, fmt.Errorf("find unsealed events: %w", err)
+		return nil, fmt.Errorf("find unsealed events: %w", err)
 	}
-	total := 0
-	var failures []error
-	for len(queue) > 0 {
-		var again []string
-		for _, ws := range queue {
-			if err := ctx.Err(); err != nil {
-				return total, errors.Join(append(failures, err)...)
-			}
-			n, err := s.sealBatch(ctx, ws, batch)
-			total += n
-			if err != nil {
-				failures = append(failures, fmt.Errorf("seal workspace %s: %w", ws, err))
-			} else if n == batch {
-				again = append(again, ws)
-			}
+	return queue, nil
+}
+
+type chainHead struct {
+	seq  int64
+	hash proof.Hash
+}
+
+// memory holds the last chain head this process saw in each workspace. A database whose chain
+// went backwards or changed below that point was rewritten or restored, and sealing on top
+// would sign the result. This protects a running process only: a restart forgets it, and then
+// nothing but an anchor kept outside the database can tell.
+type memory struct {
+	sync.Mutex
+	heads    map[string]chainHead
+	reported map[string]bool
+}
+
+func (m *memory) get(ws string) chainHead {
+	m.Lock()
+	defer m.Unlock()
+	return m.heads[ws]
+}
+
+// advance never moves back, because two calls can finish out of order.
+func (m *memory) advance(ws string, h chainHead) {
+	m.Lock()
+	defer m.Unlock()
+	if m.heads == nil {
+		m.heads, m.reported = map[string]chainHead{}, map[string]bool{}
+	}
+	if h.seq > m.heads[ws].seq {
+		m.heads[ws] = h
+	}
+	delete(m.reported, ws)
+}
+
+// firstReport is true once for each interruption, so the log is not flooded.
+func (m *memory) firstReport(ws string) bool {
+	m.Lock()
+	defer m.Unlock()
+	if m.reported[ws] {
+		return false
+	}
+	m.reported[ws] = true
+	return true
+}
+
+// checkHead compares the stored chain with memory and returns what is wrong, or "".
+func (s *Service) checkHead(ctx context.Context, tx pgx.Tx, ws string, stored chainHead) (string, error) {
+	known := s.memory.get(ws)
+	if known.seq == 0 {
+		return "", nil
+	}
+	const advice = "; sealing has stopped. Compare with an exported anchor, and restart the server only if the change was intended"
+	if stored.seq < known.seq {
+		return fmt.Sprintf("the chain went back from event %d to %d%s", known.seq, stored.seq, advice), nil
+	}
+	hash := stored.hash[:]
+	if stored.seq > known.seq { // another process sealed more; it must have built on what we know
+		err := tx.QueryRow(ctx, `SELECT hash FROM lf.events WHERE workspace_id = $1 AND seq = $2`, ws, known.seq).Scan(&hash)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return "", err
 		}
-		queue = again
+		if err != nil {
+			hash = nil
+		}
 	}
-	return total, errors.Join(failures...)
+	if !bytes.Equal(hash, known.hash[:]) {
+		return fmt.Sprintf("the hash of sealed event %d has changed%s", known.seq, advice), nil
+	}
+	return "", nil
+}
+
+func readHead(ctx context.Context, tx pgx.Tx, ws string) (chainHead, error) {
+	var h chainHead
+	var hash []byte
+	err := tx.QueryRow(ctx, `SELECT seq, hash FROM lf.chain_heads WHERE workspace_id = $1`, ws).Scan(&h.seq, &hash)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return h, nil
+	}
+	if err == nil && copy(h.hash[:], hash) != len(h.hash) {
+		err = errors.New("the chain head is damaged")
+	}
+	return h, err
 }
 
 // sealBatch seals the oldest unsealed events of one workspace. "Unsealed" is a property of the
 // row and not a position, so an event that commits late with an older id is simply picked up
 // by a later batch.
 func (s *Service) sealBatch(ctx context.Context, ws string, batch int) (sealed int, err error) {
-	err = s.db.InSystem(ctx, func(tx pgx.Tx) error {
-		sealed = 0
+	var head chainHead
+	var stopped string
+	err = s.db.InSystem(ctx, func(tx pgx.Tx) (err error) {
+		sealed, stopped, head = 0, "", chainHead{}
 		// The lock is taken in its own statement: under READ COMMITTED the next statement then
 		// sees everything the previous holder committed.
 		var locked bool
@@ -79,16 +179,14 @@ func (s *Service) sealBatch(ctx context.Context, ws string, batch int) (sealed i
 		if !locked {
 			return nil // another process is sealing this workspace
 		}
-		var seq int64
-		var prev proof.Hash
-		var head []byte
-		err := tx.QueryRow(ctx, `SELECT seq, hash FROM lf.chain_heads WHERE workspace_id = $1`, ws).Scan(&seq, &head)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		head, err = readHead(ctx, tx, ws)
+		if err != nil {
 			return err
 		}
-		if err == nil && copy(prev[:], head) != len(prev) {
-			return fmt.Errorf("the chain head is damaged")
+		if stopped, err = s.checkHead(ctx, tx, ws, head); err != nil || stopped != "" {
+			return err
 		}
+		seq, prev := head.seq, head.hash
 		rows, err := tx.Query(ctx, `SELECT `+eventColumns+` FROM lf.events
 			WHERE workspace_id = $1 AND seq IS NULL ORDER BY id LIMIT $2`, ws, batch)
 		if err != nil {
@@ -140,11 +238,21 @@ func (s *Service) sealBatch(ctx context.Context, ws string, batch int) (sealed i
 			ON CONFLICT (workspace_id) DO UPDATE SET seq = EXCLUDED.seq, hash = EXCLUDED.hash`, ws, seq, prev[:]); err != nil {
 			return err
 		}
-		sealed = len(ids)
+		sealed, head = len(ids), chainHead{seq, prev}
 		return nil
 	})
 	if err != nil {
 		return 0, err
+	}
+	if stopped != "" {
+		// Not an error of the call: that would slow down sealing for every other workspace.
+		if s.memory.firstReport(ws) {
+			slog.Error("audit chain changed", "workspace", ws, "problem", stopped)
+		}
+		return 0, nil
+	}
+	if head.seq > 0 {
+		s.memory.advance(ws, head)
 	}
 	return sealed, nil
 }

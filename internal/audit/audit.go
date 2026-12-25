@@ -21,9 +21,11 @@ import (
 )
 
 type Service struct {
-	db      *store.DB
-	signer  *proof.Signer
-	trusted []ed25519.PublicKey
+	db             *store.DB
+	signer         *proof.Signer
+	trusted        []ed25519.PublicKey
+	unsignedBefore time.Time
+	memory         memory
 }
 
 var _ domain.AuditService = (*Service)(nil)
@@ -40,6 +42,11 @@ func New(db *store.DB, signer *proof.Signer) *Service {
 // Trust adds public keys whose signatures Verify accepts, such as a key retired by rotation.
 // Call it before the service is used.
 func (s *Service) Trust(keys ...ed25519.PublicKey) { s.trusted = append(s.trusted, keys...) }
+
+// AllowUnsignedBefore accepts unsigned checkpoints from before t, for a server that ran without
+// a signing key at first. Otherwise every unsigned checkpoint is a finding once a key is
+// known. Call it before the service is used.
+func (s *Service) AllowUnsignedBefore(t time.Time) { s.unsignedBefore = t }
 
 const eventColumns = `id, type, subject_type, subject_id, actor_id, payload::text, occurred_at, seq, prev_hash, hash`
 
@@ -136,13 +143,17 @@ func (s *Service) Status(ctx context.Context, a domain.Actor) (domain.AuditStatu
 	}
 	err := s.db.ReadWorkspace(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
 		st = domain.AuditStatus{}
-		var head []byte
 		var oldest *time.Time
-		err := tx.QueryRow(ctx, `SELECT seq, hash FROM lf.chain_heads WHERE workspace_id = $1`, a.WorkspaceID).Scan(&st.SealedSeq, &head)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		head, err := readHead(ctx, tx, a.WorkspaceID)
+		if err != nil {
 			return err
 		}
-		st.HeadHash = hex.EncodeToString(head)
+		if head.seq > 0 {
+			st.SealedSeq, st.HeadHash = head.seq, head.hash.String()
+		}
+		if st.SealingStopped, err = s.checkHead(ctx, tx, a.WorkspaceID, head); err != nil {
+			return err
+		}
 		if err := tx.QueryRow(ctx, `SELECT count(*), min(occurred_at) FROM lf.events WHERE workspace_id = $1 AND seq IS NULL`,
 			a.WorkspaceID).Scan(&st.Unsealed, &oldest); err != nil {
 			return err
@@ -165,6 +176,15 @@ func (s *Service) Status(ctx context.Context, a domain.Actor) (domain.AuditStatu
 	return st, wrap(err)
 }
 
+// A receipt carries its payload twice, so a response can reach about twice maxReceiptBytes.
+const (
+	maxReceipts     = 200
+	maxReceiptBytes = 4 << 20
+
+	transferEvents = `workspace_id = $1 AND ((subject_type = 'transfer' AND subject_id = $2)
+		OR (subject_type = 'approval' AND subject_id IN (SELECT id FROM lf.approvals WHERE workspace_id = $1 AND transfer_id = $2)))`
+)
+
 func (s *Service) TransferReceipts(ctx context.Context, a domain.Actor, transferID string) ([]domain.Receipt, error) {
 	if err := a.Require(domain.ScopeAuditRead); err != nil {
 		return nil, err
@@ -180,10 +200,18 @@ func (s *Service) TransferReceipts(ctx context.Context, a domain.Actor, transfer
 		if !exists {
 			return domain.NotFound("transfer", transferID)
 		}
-		rows, err := tx.Query(ctx, `SELECT `+eventColumns+` FROM lf.events
-			WHERE workspace_id = $1 AND ((subject_type = 'transfer' AND subject_id = $2)
-			   OR (subject_type = 'approval' AND subject_id IN (SELECT id FROM lf.approvals WHERE workspace_id = $1 AND transfer_id = $2)))
-			ORDER BY seq`, a.WorkspaceID, transferID)
+		var count, size int64
+		if err := tx.QueryRow(ctx, `SELECT count(*), coalesce(sum(octet_length(payload::text)), 0) FROM lf.events WHERE `+transferEvents,
+			a.WorkspaceID, transferID).Scan(&count, &size); err != nil {
+			return err
+		}
+		if count > maxReceipts || size > maxReceiptBytes {
+			return domain.E(http.StatusRequestEntityTooLarge, domain.CodePayloadTooLarge,
+				"this transfer has %d events with %d bytes, more than the %d events or %d bytes that fit in one response; "+
+					"use `ledgerforge audit export` for its events and checkpoints, and `ledgerforge verify` to check them",
+				count, size, maxReceipts, maxReceiptBytes).With("events", count).With("bytes", size)
+		}
+		rows, err := tx.Query(ctx, `SELECT `+eventColumns+` FROM lf.events WHERE `+transferEvents+` ORDER BY seq`, a.WorkspaceID, transferID)
 		if err != nil {
 			return err
 		}

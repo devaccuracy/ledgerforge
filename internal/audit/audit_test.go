@@ -33,7 +33,7 @@ func TestVerifyIsCleanForEveryLifecycle(t *testing.T) {
 			t.Error("nothing was sealed")
 		}
 		r := f.clean("after sealing")
-		if r.Pending != 0 || r.Checkpoints != (r.Events+3)/4 || r.Transfers != 13 || r.Accounts != 2 || r.Entries == 0 || r.Anchored {
+		if r.Pending != 0 || r.Checkpoints != (r.Events+3)/4 || r.Signed+r.Unsigned != r.Checkpoints || (r.Signed > 0) != (s != nil) || r.Transfers != 13 || r.Accounts != 2 || r.Entries == 0 || r.Anchored {
 			t.Errorf("unexpected report: %+v", r)
 		}
 	}
@@ -68,11 +68,34 @@ func TestTampering(t *testing.T) {
 		{"approval status", `UPDATE lf.approvals SET status = 'approved' WHERE transfer_id = $1`, "waiting", []string{"approval", "approval_event"}, "*"},
 		{"approval deleted", `DELETE FROM lf.approvals WHERE transfer_id = $1`, "approved", []string{"transfer_approval", "approval_event"}, ""},
 		{"admission decision", `UPDATE lf.admissions SET decision = 'denied' WHERE transfer_id = $1`, "posted", []string{"admission"}, ""},
-		{"transfer deleted", `DELETE FROM lf.transfers WHERE id = $1`, "failed", []string{"transfer_missing", "transfer_legs", "admission"}, ""},
+		{"transfer deleted", `DELETE FROM lf.transfers WHERE id = $1`, "failed", []string{"transfer_missing", "transfer_legs"}, ""},
 		{"event payload", `UPDATE lf.events SET payload = replace(payload::text, '"100"', '"999"')::json WHERE subject_id = $1`, "posted", []string{"event_hash", "transfer_event"}, "event"},
 		{"event payload whitespace", `UPDATE lf.events SET payload = (payload::text || ' ')::json WHERE subject_id = $1`, "posted", []string{"event_hash"}, "event"},
 		{"event actor", `UPDATE lf.events SET actor_id = 'prn_somebody' WHERE subject_id = $1`, "posted", []string{"event_hash"}, "event"},
 		{"event time", `UPDATE lf.events SET occurred_at = occurred_at - interval '1 microsecond' WHERE subject_id = $1`, "posted", []string{"event_hash"}, "event"},
+		{"approval reason", `UPDATE lf.approvals SET decision_reason = 'forged' WHERE transfer_id = $1`, "approved", []string{"approval_event"}, "*"},
+		{"approval decision time", `UPDATE lf.approvals SET decided_at = decided_at - interval '1 year' WHERE transfer_id = $1`, "approved", []string{"approval_event"}, "*"},
+		{"approval trigger", `UPDATE lf.approvals SET trigger = '{"limit":"1"}' WHERE transfer_id = $1`, "waiting", []string{"approval_event"}, "*"},
+		{"approval deadline", `UPDATE lf.approvals SET expires_at = now() + interval '9 years' WHERE transfer_id = $1`, "waiting", []string{"approval_event"}, "*"},
+		{"transfer description", `UPDATE lf.transfers SET description = 'x' WHERE id = $1`, "held", []string{"transfer_event"}, ""},
+		{"transfer metadata", `UPDATE lf.transfers SET metadata = '{"a":1}' WHERE id = $1`, "held", []string{"transfer_event"}, ""},
+		{"transfer failure code", `UPDATE lf.transfers SET failure_code = 'x' WHERE id = $1`, "failed", []string{"transfer_event"}, ""},
+		{"transfer effective_at", `UPDATE lf.transfers SET effective_at = effective_at - interval '1 year' WHERE id = $1`, "posted", []string{"transfer_event", "entry_time"}, ""},
+		{"transfer created_at", `UPDATE lf.transfers SET created_at = created_at - interval '1 second' WHERE id = $1`, "posted", []string{"transfer_event"}, ""},
+		{"transfer execute_at", `UPDATE lf.transfers SET execute_at = now() WHERE id = $1`, "scheduled", []string{"transfer_event"}, ""},
+		{"transfer expires_at", `UPDATE lf.transfers SET expires_at = now() + interval '9 years' WHERE id = $1`, "held", []string{"transfer_event"}, ""},
+		{"transfer settled_at", `UPDATE lf.transfers SET settled_at = now() - interval '1 year' WHERE id = $1`, "posted", []string{"transfer_event"}, ""},
+		{"entries of a posting backdated", `UPDATE lf.entries SET effective_at = effective_at - interval '1 year' WHERE transfer_id = $1`, "posted", []string{"entry_time"}, ""},
+		{"entries of a capture backdated", `UPDATE lf.entries SET effective_at = effective_at - interval '1 year' WHERE transfer_id = $1 AND (bucket = 'posted' OR amount < 0)`, "partial", []string{"entry_time"}, ""},
+		{"held entries backdated", `UPDATE lf.entries SET effective_at = effective_at - interval '1 year' WHERE transfer_id = $1`, "held", []string{"entry_time"}, ""},
+		{"account floor", `UPDATE lf.accounts SET floor = NULL WHERE workspace_id = $1 AND floor = 0`, "", []string{"account_event"}, "dst"},
+		{"account name", `UPDATE lf.accounts SET name = 'x' WHERE workspace_id = $1 AND floor = 0`, "", []string{"account_event"}, "dst"},
+		{"account status", `UPDATE lf.accounts SET status = 'frozen' WHERE workspace_id = $1 AND floor = 0`, "", []string{"account_event"}, "dst"},
+		{"account metadata", `UPDATE lf.accounts SET metadata = '{"a":"b"}' WHERE workspace_id = $1 AND floor = 0`, "", []string{"account_event"}, "dst"},
+		{"account invented", `INSERT INTO lf.accounts (id, workspace_id, ledger_id, asset, name, kind) SELECT 'acc_ghost', workspace_id, ledger_id, asset, 'ghost', kind FROM lf.accounts WHERE workspace_id = $1 AND floor = 0`, "", []string{"account_event"}, "acc_ghost"},
+		{"principal scopes", `UPDATE lf.principals SET scopes = '{*,agents:manage}' WHERE workspace_id = $1 AND kind = 'agent'`, "", []string{"principal_event"}, "agent"},
+		{"principal status", `UPDATE lf.principals SET status = 'frozen' WHERE workspace_id = $1 AND kind = 'agent'`, "", []string{"principal_event"}, "agent"},
+		{"policy invented", `INSERT INTO lf.policies (principal_id, workspace_id, version, document, updated_by) SELECT id, workspace_id, 1, '{"rules":[]}', 'x' FROM lf.principals WHERE workspace_id = $1 AND kind = 'agent'`, "", []string{"policy_event"}, "agent"},
 		{"event deleted", `DELETE FROM lf.events WHERE workspace_id = $1 AND seq = 2`, "", []string{"event_missing", "checkpoint_root"}, "seq 2"},
 		{"last event of a checkpoint deleted", `DELETE FROM lf.events WHERE workspace_id = $1 AND seq = 4`, "", []string{"checkpoint_event_missing", "event_missing"}, "checkpoint 4"},
 		{"event hash", `UPDATE lf.events SET hash = sha256(hash) WHERE workspace_id = $1 AND seq = 2`, "", []string{"event_hash", "event_link", "checkpoint_root"}, "*"},
@@ -123,7 +146,7 @@ func TestTampering(t *testing.T) {
 					t.Errorf("no %s finding in %+v", kind, r.Findings)
 				}
 			}
-			want := map[string]string{"": arg, "event": eventID, "ws": f.ws, "dst": f.dst}[c.subject]
+			want := map[string]string{"": arg, "event": eventID, "ws": f.ws, "dst": f.dst, "agent": f.agent.ID()}[c.subject]
 			if want == "" {
 				want = c.subject
 			}
@@ -156,8 +179,10 @@ func (f *fixture) checkpoints() []domain.Checkpoint {
 
 func TestRewrittenChainNeedsAnAnchor(t *testing.T) {
 	db := storetest.New(t)
-	// With the signing key in the attacker's hands, or no key at all, only an anchor helps.
-	for name, s := range map[string]*proof.Signer{"unsigned": nil, "stolen key": signer(t, 1)} {
+	// Write access to the database is enough for this; no key has to be stolen. Once the seals
+	// are removed, the server's own sealer signs whatever events it finds after a restart. Only
+	// an anchor kept outside the database helps.
+	for name, s := range map[string]*proof.Signer{"unsigned": nil, "signed": signer(t, 1)} {
 		f := newFixture(t, db, s)
 		f.everyKind()
 		f.seal(4)
@@ -167,8 +192,8 @@ func TestRewrittenChainNeedsAnAnchor(t *testing.T) {
 		if err := json.Unmarshal(file, &anchor); err != nil {
 			t.Fatal(err)
 		}
-		if r := f.clean("untouched, with an anchor", anchor...); !r.Anchored {
-			t.Error("report does not say it was anchored")
+		if r := f.clean("untouched, with an anchor", anchor...); !r.Anchored || r.AnchoredSeq != anchor[0].ToSeq {
+			t.Error("report does not say how far it is anchored")
 		}
 		f.post()
 		f.seal(4)
@@ -178,13 +203,23 @@ func TestRewrittenChainNeedsAnAnchor(t *testing.T) {
 		f.tamper(`DELETE FROM lf.chain_heads WHERE workspace_id = $1`, f.ws)
 		f.tamper(`UPDATE lf.events SET seq = NULL, hash = NULL, prev_hash = NULL,
 			actor_id = CASE WHEN seq = 2 THEN 'prn_scapegoat' ELSE actor_id END WHERE workspace_id = $1`, f.ws)
+
+		// The running server remembers the chain and refuses to sign another one.
+		if n := f.seal(4); n != 0 {
+			t.Errorf("%s: sealed %d events over a rewritten chain", name, n)
+		}
+		if st, err := f.svc.Status(ctx, f.auditor); err != nil || !strings.Contains(st.SealingStopped, "went back") {
+			t.Errorf("%s: status %+v, %v", name, st, err)
+		}
+		f.svc = New(db, s) // a restart forgets
 		f.seal(4)
 
 		f.clean(name + ": rewritten chain without an anchor")
 		r := f.verify(anchor...)
 		roots := 0
 		for _, finding := range r.Findings {
-			if finding.Kind == "anchor_mismatch" && strings.HasPrefix(finding.Message, "merkle_root") {
+			// The last batch may now end at another event, so its checkpoint is gone.
+			if finding.Kind == "anchor_mismatch" && strings.HasPrefix(finding.Message, "merkle_root") || finding.Kind == "anchor_missing" {
 				roots++
 			}
 		}
@@ -211,8 +246,13 @@ func TestKeyRotation(t *testing.T) {
 	f.svc = New(f.db, old)
 	f.post()
 	f.seal(0)
+	if r := f.verify(); len(r.Findings) != 1 || r.Findings[0].Kind != "checkpoint_unsigned" || r.Signed != 1 || r.Unsigned != 1 {
+		t.Errorf("signing switched on without LF_UNSIGNED_BEFORE: %+v", r)
+	}
+	f.svc.AllowUnsignedBefore(f.checkpoints()[0].CreatedAt)
 	f.clean("signing switched on")
 	f.svc = New(f.db, fresh)
+	f.svc.AllowUnsignedBefore(f.checkpoints()[0].CreatedAt)
 	f.post()
 	f.seal(0)
 	if r := f.verify(); len(r.Findings) != 1 || r.Findings[0].Kind != "checkpoint_key" || r.Findings[0].Actual != old.KeyID() {
@@ -232,6 +272,9 @@ func TestFindingsAreCapped(t *testing.T) {
 		t.Errorf("%d findings, last %+v", len(r.Findings), last)
 	}
 }
+
+// seeded is the number of events newFixture writes: three principals and two accounts.
+const seeded = 5
 
 // assertChain checks the stored chain without going through Verify.
 func assertChain(t *testing.T, f *fixture, want int64) {
@@ -305,15 +348,16 @@ func TestConcurrentSealersAndWriters(t *testing.T) {
 	close(done)
 	sealers.Wait()
 	sealed.Add(int64(a.seal(7)))
-	if sealed.Load() != writers*each {
-		t.Errorf("sealers report %d events, want %d", sealed.Load(), writers*each)
+	if sealed.Load() != 2*seeded+writers*each {
+		t.Errorf("sealers report %d events, want %d", sealed.Load(), 2*seeded+writers*each)
 	}
-	assertChain(t, a, writers*each*2/3)
-	assertChain(t, b, writers*each/3)
+	assertChain(t, a, seeded+writers*each*2/3)
+	assertChain(t, b, seeded+writers*each/3)
 }
 
 func TestLateCommitIsSealedLater(t *testing.T) {
 	f := newFixture(t, storetest.New(t), nil)
+	f.seal(0)
 	late, err := f.db.Pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -334,7 +378,7 @@ func TestLateCommitIsSealedLater(t *testing.T) {
 	if n := f.seal(0); n != 1 {
 		t.Fatalf("sealed %d, want the late event", n)
 	}
-	assertChain(t, f, 2)
+	assertChain(t, f, seeded+2)
 }
 
 func TestSealContinuesPastABrokenWorkspace(t *testing.T) {
@@ -474,7 +518,7 @@ func TestListsStatusAndScopes(t *testing.T) {
 		{domain.EventFilter{Type: "approval.*"}, 7},
 		{domain.EventFilter{Type: "transfer"}, 0},
 		{domain.EventFilter{SubjectID: transfers["captured"].ID}, 2},
-		{domain.EventFilter{ActorID: f.human.ID()}, 3},
+		{domain.EventFilter{ActorID: f.human.ID()}, 2},
 	} {
 		if got := list(c.filter); len(got) != c.want {
 			t.Errorf("%+v matched %d, want %d", c.filter, len(got), c.want)
@@ -542,4 +586,171 @@ func BenchmarkVerify100k(b *testing.B) {
 		b.Fatal(err)
 	}
 	b.Run("with statistics", run)
+}
+
+// move posts or unholds money on a transfer the way an insider would: the leg, the entries and
+// the account counters all agree, and only the event is missing.
+func (f *fixture) move(id string, posted, held int64) {
+	f.t.Helper()
+	f.tamper(`INSERT INTO lf.entries (workspace_id, transfer_id, leg_no, account_id, bucket, side, amount, effective_at)
+		SELECT workspace_id, transfer_id, 0, CASE s WHEN 'debit' THEN source_account_id ELSE destination_account_id END, b.k, s, b.v, now()
+		FROM lf.transfer_legs, unnest(ARRAY['debit','credit']) s, (VALUES ('posted', $2::numeric), ('held', $3::numeric)) b(k, v)
+		WHERE transfer_id = $1 AND b.v <> 0`, id, posted, held)
+	f.tamper(`UPDATE lf.transfer_legs SET captured = captured + $2::numeric, released = released - $3::numeric - $2::numeric WHERE transfer_id = $1`, id, posted, held)
+	f.tamper(`UPDATE lf.accounts SET posted_debits = posted_debits + $2::numeric, held_debits = held_debits + $3::numeric WHERE id = (SELECT source_account_id FROM lf.transfer_legs WHERE transfer_id = $1)`, id, posted, held)
+	f.tamper(`UPDATE lf.accounts SET posted_credits = posted_credits + $2::numeric, held_credits = held_credits + $3::numeric WHERE id = (SELECT destination_account_id FROM lf.transfer_legs WHERE transfer_id = $1)`, id, posted, held)
+}
+
+func TestMoneyMovedOnOpenHoldsIsFound(t *testing.T) {
+	db := storetest.New(t)
+	for _, c := range []struct {
+		name, transfer string
+		posted, held   int64
+		field          string
+	}{
+		{"second capture without an event", "partial", 60, -60, "captured"},
+		{"capture of an untouched hold", "held", 100, -100, "captured"},
+		{"hold released", "held", 0, -100, "released"},
+		{"waiting transfer released", "waiting", 0, -100, "released"},
+	} {
+		f := newFixture(t, db, signer(t, 1))
+		id := f.everyKind()[c.transfer].ID
+		f.seal(4)
+		f.clean(c.name)
+		f.move(id, c.posted, c.held)
+		found := false
+		for _, x := range f.verify().Findings {
+			found = found || x.Kind == "transfer_event" && x.Subject == id && strings.Contains(x.Message, c.field)
+		}
+		if !found {
+			t.Errorf("%s was not found: %+v", c.name, f.verify().Findings)
+		}
+	}
+}
+
+func TestStrippedSignaturesAreFound(t *testing.T) {
+	f := newFixture(t, storetest.New(t), signer(t, 1))
+	f.everyKind()
+	f.seal(4)
+	f.tamper(`UPDATE lf.checkpoints SET signature = NULL, key_id = NULL WHERE workspace_id = $1`, f.ws)
+	r := f.verify()
+	if r.OK || r.Findings[0].Kind != "checkpoint_unsigned" || int64(len(r.Findings)) != r.Checkpoints {
+		t.Errorf("%+v", r)
+	}
+}
+
+func TestTenantRoleCannotSeal(t *testing.T) {
+	f := newFixture(t, storetest.New(t), nil)
+	for _, sql := range []string{
+		`UPDATE lf.events SET seq = 1, prev_hash = '\x00', hash = '\x01' WHERE workspace_id = $1 AND seq IS NULL`,
+		`INSERT INTO lf.events (id, workspace_id, type, subject_type, subject_id, actor_id, payload, occurred_at, seq, prev_hash, hash)
+			VALUES ('evt_x', $1, 'x.y', 'x', 'x', 'x', '{}', now(), 1, '\x00', '\x01')`,
+	} {
+		err := f.db.InWorkspace(ctx, f.ws, func(tx pgx.Tx) error { _, err := tx.Exec(ctx, sql, f.ws); return err })
+		if err == nil || !strings.Contains(err.Error(), "permission denied") {
+			t.Errorf("tenant role: %v", err)
+		}
+	}
+}
+
+func TestBacklogDoesNotDelayOthers(t *testing.T) {
+	db := storetest.New(t)
+	a, b := newFixture(t, db, nil), newFixture(t, db, nil)
+	b.seal(0)
+	a.tamper(`INSERT INTO lf.events (id, workspace_id, type, subject_type, subject_id, actor_id, payload, occurred_at)
+		SELECT 'evt_' || lpad(i::text, 26, '0'), $1, 'ledger.created', 'ledger', 'l' || i, 'x', '{}', now() FROM generate_series(1, 20000) i`, a.ws)
+	done := make(chan struct{})
+	go func() { defer close(done); a.svc.Seal(ctx, 100) }() //nolint:errcheck
+	waitFor := func(ws string, n int) bool {
+		for {
+			var got int
+			if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM lf.events WHERE workspace_id = $1 AND seq IS NOT NULL`, ws).Scan(&got); err != nil {
+				t.Error(err)
+				return false
+			}
+			if got >= n {
+				return true
+			}
+			select {
+			case <-done:
+				return false
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}
+	waitFor(a.ws, 1)
+	b.post()
+	if !waitFor(b.ws, 6) {
+		t.Error("the call that was busy with a backlog ignored another workspace's new event")
+	}
+	<-done
+}
+
+func TestReceiptsAreLimited(t *testing.T) {
+	f := newFixture(t, storetest.New(t), nil)
+	many, large := f.post(), f.post()
+	insert := func(first, last, size int, id string) {
+		f.tamper(`INSERT INTO lf.events (id, workspace_id, type, subject_type, subject_id, actor_id, payload, occurred_at)
+			SELECT 'evt_' || lpad(i::text, 26, '0'), $1, 'transfer.captured', 'transfer', $2, 'x', json_build_object('m', repeat('x', $5::int)), now()
+			FROM generate_series($3::int, $4::int) i`, f.ws, id, first, last, size)
+	}
+	insert(1, 1000, 1, many.ID)
+	insert(2001, 2010, 1<<20, large.ID)
+	f.seal(0)
+	for _, id := range []string{many.ID, large.ID} {
+		if _, err := f.svc.TransferReceipts(ctx, f.auditor, id); !domain.IsCode(err, domain.CodePayloadTooLarge) || !strings.Contains(err.Error(), "audit export") {
+			t.Errorf("err = %v", err)
+		}
+	}
+}
+
+func TestSealerNoticesAChangedHash(t *testing.T) {
+	f := newFixture(t, storetest.New(t), signer(t, 1))
+	f.post()
+	f.seal(0)
+	// Another process seals on top of a chain whose last known event was replaced.
+	f.tamper(`UPDATE lf.events SET hash = sha256(hash) WHERE workspace_id = $1 AND seq = (SELECT seq FROM lf.chain_heads WHERE workspace_id = $1)`, f.ws)
+	f.post()
+	if _, err := New(f.db, signer(t, 1)).Seal(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	f.post()
+	if n := f.seal(0); n != 0 {
+		t.Errorf("sealed %d events", n)
+	}
+	if st, err := f.svc.Status(ctx, f.auditor); err != nil || !strings.Contains(st.SealingStopped, "has changed") {
+		t.Errorf("%+v, %v", st, err)
+	}
+}
+
+func TestDenialsNeedTheirAdmission(t *testing.T) {
+	f := newFixture(t, storetest.New(t), nil)
+	adm := domain.Admission{ID: store.NewID(store.PrefixAdmission), PrincipalID: f.agent.ID(), Reference: "r", Decision: domain.DecisionDenied,
+		Code: domain.CodePolicyDenied, Details: map[string]any{"limit": "5"}, CreatedAt: store.Now()}
+	err := f.db.InWorkspace(ctx, f.ws, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO lf.admissions (id, workspace_id, principal_id, reference, decision, code, details, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+			adm.ID, f.ws, adm.PrincipalID, adm.Reference, adm.Decision, adm.Code, adm.Details, adm.CreatedAt); err != nil {
+			return err
+		}
+		if _, err := store.Append(ctx, tx, f.ws, store.EventPolicyDenied, adm.PrincipalID, adm.PrincipalID, adm); err != nil {
+			return err
+		}
+		operator := domain.Admission{ID: "adm_operator", Decision: domain.DecisionDenied} // has no row
+		_, err := store.Append(ctx, tx, f.ws, store.EventPolicyDenied, "operator", "operator", operator)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clean("one refusal")
+	for _, sql := range []string{
+		`UPDATE lf.admissions SET details = '{"limit":"9"}' WHERE id = $1`,
+		`UPDATE lf.admissions SET details = '{"limit":"5"}', id = 'adm_other' WHERE id = $1`,
+		`DELETE FROM lf.admissions WHERE $1 <> '' AND decision = 'denied'`,
+	} {
+		f.tamper(sql, adm.ID)
+		if r := f.verify(); r.OK || r.Findings[0].Kind != "admission_event" || r.Findings[0].Subject != adm.ID {
+			t.Errorf("%s: %+v", sql, r.Findings)
+		}
+	}
 }
