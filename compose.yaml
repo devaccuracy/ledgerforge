@@ -25,6 +25,7 @@ services:
       LF_DATABASE_URL: postgres://ledgerforge:${POSTGRES_PASSWORD}@postgres:5432/ledgerforge?sslmode=disable
       LF_OPERATOR_TOKEN: ${LF_OPERATOR_TOKEN:-}
       LF_SIGNING_KEY: ${LF_SIGNING_KEY:-}
+      LF_TRUSTED_KEYS: ${LF_TRUSTED_KEYS:-}
     ports:
       - "127.0.0.1:8420:8420"
     read_only: true
