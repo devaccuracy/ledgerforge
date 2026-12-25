@@ -4005,7 +4005,11 @@ components:
           description: Base64 Ed25519. Get it once over a channel you trust and keep it.
         sealing_stopped:
           type: string
-          description: Why the sealer refuses to seal more events, because the stored chain went back or changed.
+          description: Why sealing stopped, because the stored chain went back or changed. It stays until an operator
+            runs `ledgerforge audit resume`.
+        sealing_waits:
+          type: string
+          description: What keeps events unsealed although nothing is wrong with the chain, such as a missing signing key.
     Finding:
       type: object
       required:

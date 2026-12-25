@@ -131,6 +131,9 @@ func (s *Service) ListCheckpoints(ctx context.Context, a domain.Actor, o domain.
 	return page, nil
 }
 
+// waitingLong is when unsealed events need an explanation. Sealing normally takes a second.
+const waitingLong = 30 * time.Second
+
 func (s *Service) Status(ctx context.Context, a domain.Actor) (domain.AuditStatus, error) {
 	var st domain.AuditStatus
 	if err := a.Require(domain.ScopeAuditRead); err != nil {
@@ -171,6 +174,10 @@ func (s *Service) Status(ctx context.Context, a domain.Actor) (domain.AuditStatu
 			return nil
 		}
 		st.LastCheckpoint = &cp
+		if st.SealingStopped == "" && cp.Signature != "" && oldest != nil && time.Since(*oldest) > waitingLong {
+			st.SealingWaits = "events have waited longer than usual. The checkpoints of this workspace are signed, so only a server " +
+				"that runs the workers and has LF_SIGNING_KEY can seal more; check that one is running"
+		}
 		return err
 	})
 	if s.signer != nil {

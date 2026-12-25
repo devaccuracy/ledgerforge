@@ -427,6 +427,13 @@ func (f *Fake) Status(_ context.Context, a domain.Actor) (domain.AuditStatus, er
 	return result[domain.AuditStatus](f, "Status"), nil
 }
 
+func (f *Fake) ResumeSealing(_ context.Context, operator domain.Actor) (domain.SealingResume, error) {
+	if err := f.enter("ResumeSealing", operator, "operator"); err != nil {
+		return domain.SealingResume{}, err
+	}
+	return result[domain.SealingResume](f, "ResumeSealing"), nil
+}
+
 func (f *Fake) Verify(_ context.Context, a domain.Actor, anchor []domain.Checkpoint) (domain.AuditReport, error) {
 	if err := f.enter("Verify", a, domain.ScopeAuditRead, anchor); err != nil {
 		return domain.AuditReport{}, err

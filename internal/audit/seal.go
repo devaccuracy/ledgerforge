@@ -8,7 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"net/http"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -31,7 +35,10 @@ func (s *Service) Seal(ctx context.Context, batch int) (int, error) {
 		batch = defaultBatch
 	}
 	batch = min(batch, maxBatch)
-	announce, err := s.start(ctx)
+	if err := s.start(ctx); err != nil {
+		return 0, err
+	}
+	unsigned, err := s.awaitingSignature(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -44,8 +51,8 @@ func (s *Service) Seal(ctx context.Context, batch int) (int, error) {
 		if err != nil {
 			return total, errors.Join(append(failures, err)...)
 		}
-		queue = append(queue, announce...)
-		announce = nil
+		queue = append(queue, unsigned...)
+		unsigned = nil
 		for _, ws := range queue {
 			if failed[ws] {
 				continue
@@ -66,54 +73,63 @@ func (s *Service) Seal(ctx context.Context, batch int) (int, error) {
 }
 
 // start runs once in each process that seals. It learns every chain head, so a change is noticed
-// even in a workspace that is quiet at the time. Restarting is how an operator accepts a change,
-// so it also ends earlier stops; a sealer that is still running will record its own again.
-// It returns the workspaces whose newest checkpoint is unsigned although there is a key now.
-func (s *Service) start(ctx context.Context) (announce []string, err error) {
+// even in a workspace that is quiet at the time. It never ends a stop.
+func (s *Service) start(ctx context.Context) error {
 	s.memory.Lock()
 	defer s.memory.Unlock()
 	if s.memory.started {
-		return nil, nil
+		return nil
+	}
+	rows, err := s.db.Pool.Query(ctx, `SELECT h.workspace_id, h.seq, h.hash,
+			coalesce((SELECT max(e.id COLLATE "C") FROM lf.events e WHERE e.workspace_id = h.workspace_id AND e.subject_type = 'audit' AND e.subject_id = h.workspace_id AND e.type = $1), '')
+		FROM lf.chain_heads h`, store.EventAuditResumed)
+	if err != nil {
+		return fmt.Errorf("load the chain heads: %w", err)
 	}
 	heads := map[string]chainHead{}
-	var resumed []string
-	err = s.db.InSystem(ctx, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `DELETE FROM lf.sealing_stops RETURNING workspace_id`)
+	var ws, resumed string
+	var seq int64
+	var hash []byte
+	if _, err := pgx.ForEachRow(rows, []any{&ws, &seq, &hash, &resumed}, func() error {
+		h := chainHead{seq: seq, resumed: resumed}
+		copy(h.hash[:], hash)
+		heads[ws] = h
+		return nil
+	}); err != nil {
+		return fmt.Errorf("load the chain heads: %w", err)
+	}
+	s.memory.heads, s.memory.reported, s.memory.unsigned, s.memory.started = heads, map[string]bool{}, map[string]bool{}, true
+	return nil
+}
+
+// refreshUnsigned is how often the workspaces without a signature are looked up again.
+const refreshUnsigned = time.Minute
+
+// awaitingSignature returns the workspaces whose newest checkpoint is unsigned although this
+// server has a key. They stay on the list, even if nothing happens in them, until it is signed.
+func (s *Service) awaitingSignature(ctx context.Context) ([]string, error) {
+	if s.signer == nil {
+		return nil, nil
+	}
+	s.memory.Lock()
+	defer s.memory.Unlock()
+	if now := time.Now(); now.Sub(s.memory.refreshed) >= refreshUnsigned {
+		rows, err := s.db.Pool.Query(ctx, `SELECT h.workspace_id FROM lf.chain_heads h
+			JOIN lf.checkpoints c ON c.workspace_id = h.workspace_id AND c.to_seq = h.seq WHERE c.signature IS NULL`)
 		if err != nil {
-			return err
+			return nil, fmt.Errorf("find unsigned chains: %w", err)
 		}
-		if resumed, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
-			return err
+		list, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return nil, fmt.Errorf("find unsigned chains: %w", err)
 		}
-		if rows, err = tx.Query(ctx, `SELECT workspace_id, seq, hash FROM lf.chain_heads`); err != nil {
-			return err
+		clear(s.memory.unsigned)
+		for _, ws := range list {
+			s.memory.unsigned[ws] = true
 		}
-		var ws string
-		var seq int64
-		var hash []byte
-		if _, err = pgx.ForEachRow(rows, []any{&ws, &seq, &hash}, func() error {
-			h := chainHead{seq: seq}
-			copy(h.hash[:], hash)
-			heads[ws] = h
-			return nil
-		}); err != nil || s.signer == nil {
-			return err
-		}
-		if rows, err = tx.Query(ctx, `SELECT h.workspace_id FROM lf.chain_heads h
-			JOIN lf.checkpoints c ON c.workspace_id = h.workspace_id AND c.to_seq = h.seq WHERE c.signature IS NULL`); err != nil {
-			return err
-		}
-		announce, err = pgx.CollectRows(rows, pgx.RowTo[string])
-		return err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("load the chain heads: %w", err)
+		s.memory.refreshed = now
 	}
-	for _, ws := range resumed {
-		slog.Warn("sealing resumes after a restart, on a chain that had changed", "workspace", ws)
-	}
-	s.memory.heads, s.memory.reported, s.memory.started = heads, map[string]bool{}, true
-	return announce, nil
+	return slices.Sorted(maps.Keys(s.memory.unsigned)), nil
 }
 
 // unsealed lists the workspaces with unsealed events. It jumps from one to the next in the
@@ -138,17 +154,22 @@ func (s *Service) unsealed(ctx context.Context) ([]string, error) {
 type chainHead struct {
 	seq  int64
 	hash proof.Hash
+	// resumed is the newest audit.resumed event known with this head. A newer one means that
+	// an operator accepted another chain since.
+	resumed string
 }
 
 // memory holds the newest chain head this process saw in each workspace. A database whose chain
 // went backwards or changed below that point was rewritten or restored, and sealing on top
-// would sign the result. This protects a running process only: a restart forgets it, and then
-// nothing but a checkpoint kept outside the database can tell.
+// would sign the result. This protects a running process only: a restart forgets it, and unless
+// a stop was recorded before, nothing but a checkpoint kept outside the database can tell.
 type memory struct {
 	sync.Mutex
-	started  bool
-	heads    map[string]chainHead
-	reported map[string]bool
+	started   bool
+	heads     map[string]chainHead
+	reported  map[string]bool
+	unsigned  map[string]bool // see awaitingSignature
+	refreshed time.Time
 }
 
 func (m *memory) get(ws string) chainHead {
@@ -157,12 +178,16 @@ func (m *memory) get(ws string) chainHead {
 	return m.heads[ws]
 }
 
-// advance never moves back, because two calls can finish out of order.
-func (m *memory) advance(ws string, h chainHead) {
+// advance never moves back, because two calls can finish out of order, unless an operator
+// accepted another chain. signed says whether the newest checkpoint has a signature.
+func (m *memory) advance(ws string, h chainHead, signed bool) {
 	m.Lock()
 	defer m.Unlock()
-	if h.seq > m.heads[ws].seq {
+	if known := m.heads[ws]; h.resumed > known.resumed || h.resumed == known.resumed && h.seq > known.seq {
 		m.heads[ws] = h
+	}
+	if signed {
+		delete(m.unsigned, ws)
 	}
 	delete(m.reported, ws)
 }
@@ -180,10 +205,10 @@ func (m *memory) firstReport(ws string) bool {
 
 // checkHead compares the stored chain with a head seen earlier and returns what is wrong, or "".
 func checkHead(ctx context.Context, tx pgx.Tx, ws string, known, stored chainHead) (string, error) {
-	if known.seq == 0 {
+	if known.seq == 0 || stored.resumed > known.resumed {
 		return "", nil
 	}
-	const advice = "; sealing has stopped. Compare with an exported anchor, and restart the server only if the change was intended"
+	const advice = "; sealing has stopped. Compare with an exported anchor, and run `ledgerforge audit resume` only if the change was intended, such as a restored backup"
 	if stored.seq < known.seq {
 		return fmt.Sprintf("the chain went back from event %d to %d%s", known.seq, stored.seq, advice), nil
 	}
@@ -215,7 +240,12 @@ func readStop(ctx context.Context, tx pgx.Tx, ws string) (problem string, err er
 func readHead(ctx context.Context, tx pgx.Tx, ws string) (chainHead, error) {
 	var h chainHead
 	var hash []byte
-	err := tx.QueryRow(ctx, `SELECT seq, hash FROM lf.chain_heads WHERE workspace_id = $1`, ws).Scan(&h.seq, &hash)
+	err := tx.QueryRow(ctx, `SELECT coalesce(max(id COLLATE "C"), '') FROM lf.events
+		WHERE workspace_id = $1 AND subject_type = 'audit' AND subject_id = $1 AND type = $2`, ws, store.EventAuditResumed).Scan(&h.resumed)
+	if err != nil {
+		return h, err
+	}
+	err = tx.QueryRow(ctx, `SELECT seq, hash FROM lf.chain_heads WHERE workspace_id = $1`, ws).Scan(&h.seq, &hash)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return h, nil
 	}
@@ -225,23 +255,54 @@ func readHead(ctx context.Context, tx pgx.Tx, ws string) (chainHead, error) {
 	return h, err
 }
 
-// announceSigning journals that signatures begin, if the newest checkpoint has none and this
-// server has a key. The next checkpoint, made in the same transaction, is signed.
-func (s *Service) announceSigning(ctx context.Context, tx pgx.Tx, ws string, head chainHead) error {
-	if s.signer == nil || head.seq == 0 {
-		return nil
+// headSigned tells whether the checkpoint that ends at the head has a signature. Without a
+// checkpoint, exists is false.
+func headSigned(ctx context.Context, tx pgx.Tx, ws string, head chainHead) (signed, exists bool, err error) {
+	err = tx.QueryRow(ctx, `SELECT signature IS NOT NULL FROM lf.checkpoints WHERE workspace_id = $1 AND to_seq = $2`, ws, head.seq).Scan(&signed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false, nil
 	}
-	var unsigned bool
-	err := tx.QueryRow(ctx, `SELECT signature IS NULL FROM lf.checkpoints WHERE workspace_id = $1 AND to_seq = $2`, ws, head.seq).Scan(&unsigned)
-	if errors.Is(err, pgx.ErrNoRows) || err == nil && !unsigned {
-		return nil
+	return signed, err == nil, err
+}
+
+func lockSealing(ctx context.Context, tx pgx.Tx, ws, function string) pgx.Row {
+	return tx.QueryRow(ctx, `SELECT `+function+`(hashtextextended('lf_seal:' || $1, 0))::text`, ws)
+}
+
+// ResumeSealing ends a stop. The event records what was accepted, and it is also what tells
+// running sealers to forget the chain they remember.
+func (s *Service) ResumeSealing(ctx context.Context, a domain.Actor) (domain.SealingResume, error) {
+	var out domain.SealingResume
+	if !a.Operator {
+		return out, domain.Forbidden("only an operator can resume sealing")
 	}
-	if err != nil {
+	err := s.db.InSystem(ctx, func(tx pgx.Tx) error {
+		var done string
+		if err := lockSealing(ctx, tx, a.WorkspaceID, "pg_advisory_xact_lock").Scan(&done); err != nil {
+			return err
+		}
+		var hash []byte
+		err := tx.QueryRow(ctx, `DELETE FROM lf.sealing_stops WHERE workspace_id = $1 RETURNING problem, stopped_at, remembered_seq, remembered_hash`, a.WorkspaceID).
+			Scan(&out.Problem, &out.StoppedAt, &out.RememberedSeq, &hash)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.E(http.StatusConflict, domain.CodeInvalidState, "sealing is not stopped in workspace %s", a.WorkspaceID)
+		}
+		if err != nil {
+			return err
+		}
+		head, err := readHead(ctx, tx, a.WorkspaceID)
+		if err != nil {
+			return err
+		}
+		out.StoppedAt, out.RememberedHash = out.StoppedAt.UTC(), hex.EncodeToString(hash)
+		out.CurrentSeq, out.CurrentHash = head.seq, head.hash.String()
+		_, err = store.Append(ctx, tx, a.WorkspaceID, store.EventAuditResumed, a.WorkspaceID, a.ID(), out)
 		return err
+	})
+	if err != nil {
+		return domain.SealingResume{}, wrap(err)
 	}
-	slog.Info("signing starts; no signature covers earlier events", "workspace", ws, "unsigned_to_seq", head.seq)
-	_, err = store.Append(ctx, tx, ws, store.EventSigningStarted, ws, "system", map[string]any{"key_id": s.signer.KeyID(), "unsigned_to_seq": head.seq})
-	return err
+	return out, nil
 }
 
 // sealBatch seals the oldest unsealed events of one workspace. "Unsealed" is a property of the
@@ -250,33 +311,47 @@ func (s *Service) announceSigning(ctx context.Context, tx pgx.Tx, ws string, hea
 func (s *Service) sealBatch(ctx context.Context, ws string, batch int) (sealed int, err error) {
 	var head chainHead
 	var stopped string
+	var locked, signed, needsKey bool
 	err = s.db.InSystem(ctx, func(tx pgx.Tx) (err error) {
-		sealed, stopped, head = 0, "", chainHead{}
+		sealed, stopped, head, locked, signed, needsKey = 0, "", chainHead{}, false, false, false
 		// The lock is taken in its own statement: under READ COMMITTED the next statement then
 		// sees everything the previous holder committed.
-		var locked bool
-		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended('lf_seal:' || $1, 0))`, ws).Scan(&locked); err != nil {
+		var got string
+		if err := lockSealing(ctx, tx, ws, "pg_try_advisory_xact_lock").Scan(&got); err != nil {
 			return err
 		}
-		if !locked {
+		if locked = got == "true"; !locked {
 			return nil // another process is sealing this workspace
 		}
 		head, err = readHead(ctx, tx, ws)
 		if err != nil {
 			return err
 		}
-		if stopped, err = checkHead(ctx, tx, ws, s.memory.get(ws), head); err != nil {
+		known := s.memory.get(ws)
+		if stopped, err = checkHead(ctx, tx, ws, known, head); err != nil {
 			return err
 		}
 		if stopped != "" {
-			_, err := tx.Exec(ctx, `INSERT INTO lf.sealing_stops (workspace_id, problem) VALUES ($1, $2) ON CONFLICT DO NOTHING`, ws, stopped)
+			_, err := tx.Exec(ctx, `INSERT INTO lf.sealing_stops (workspace_id, problem, remembered_seq, remembered_hash) VALUES ($1, $2, $3, $4)
+				ON CONFLICT DO NOTHING`, ws, stopped, known.seq, known.hash[:])
 			return err
 		}
 		if stopped, err = readStop(ctx, tx, ws); err != nil || stopped != "" {
 			return err
 		}
-		if err := s.announceSigning(ctx, tx, ws, head); err != nil {
+		var exists bool
+		if signed, exists, err = headSigned(ctx, tx, ws, head); err != nil {
 			return err
+		}
+		if s.signer == nil && signed {
+			needsKey = true // an unsigned checkpoint here would look like a removed signature
+			return nil
+		}
+		if s.signer != nil && exists && !signed {
+			// The next checkpoint, made in this transaction, is signed.
+			if _, err := store.Append(ctx, tx, ws, store.EventSigningStarted, ws, "system", map[string]any{"key_id": s.signer.KeyID(), "unsigned_to_seq": head.seq}); err != nil {
+				return err
+			}
 		}
 		seq, prev := head.seq, head.hash
 		rows, err := tx.Query(ctx, `SELECT `+eventColumns+` FROM lf.events
@@ -330,7 +405,8 @@ func (s *Service) sealBatch(ctx context.Context, ws string, batch int) (sealed i
 			ON CONFLICT (workspace_id) DO UPDATE SET seq = EXCLUDED.seq, hash = EXCLUDED.hash`, ws, seq, prev[:]); err != nil {
 			return err
 		}
-		sealed, head = len(ids), chainHead{seq, prev}
+		sealed, signed = len(ids), s.signer != nil
+		head.seq, head.hash = seq, prev
 		return nil
 	})
 	if err != nil {
@@ -343,8 +419,14 @@ func (s *Service) sealBatch(ctx context.Context, ws string, batch int) (sealed i
 		}
 		return 0, nil
 	}
-	if head.seq > 0 {
-		s.memory.advance(ws, head)
+	if needsKey {
+		if s.memory.firstReport(ws + " key") {
+			slog.Error("this server has no LF_SIGNING_KEY and cannot seal a workspace whose checkpoints are signed; every server that seals needs the key", "workspace", ws)
+		}
+		return 0, nil
+	}
+	if locked {
+		s.memory.advance(ws, head, signed)
 	}
 	return sealed, nil
 }

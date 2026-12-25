@@ -70,6 +70,8 @@ func TestTampering(t *testing.T) {
 		{"approval status", `UPDATE lf.approvals SET status = 'approved' WHERE transfer_id = $1`, "waiting", []string{"approval", "approval_event"}, "*"},
 		{"approval deleted", `DELETE FROM lf.approvals WHERE transfer_id = $1`, "approved", []string{"transfer_approval", "approval_event"}, ""},
 		{"admission decision", `UPDATE lf.admissions SET decision = 'denied' WHERE transfer_id = $1`, "posted", []string{"admission"}, ""},
+		{"admission invented", `INSERT INTO lf.admissions (id, workspace_id, principal_id, transfer_id, reference, decision)
+			SELECT 'adm_' || id, workspace_id, principal_id, transfer_id, 'other', 'allowed' FROM lf.admissions WHERE transfer_id = $1`, "posted", []string{"admission"}, "*"},
 		{"transfer deleted", `DELETE FROM lf.transfers WHERE id = $1`, "failed", []string{"transfer_missing", "transfer_legs"}, ""},
 		{"event payload", `UPDATE lf.events SET payload = replace(payload::text, '"100"', '"999"')::json WHERE subject_id = $1`, "posted", []string{"event_hash", "transfer_event"}, "event"},
 		{"event payload whitespace", `UPDATE lf.events SET payload = (payload::text || ' ')::json WHERE subject_id = $1`, "posted", []string{"event_hash"}, "event"},
@@ -213,7 +215,8 @@ func TestRewrittenChainNeedsAnAnchor(t *testing.T) {
 		if st, err := f.svc.Status(ctx, f.auditor); err != nil || !strings.Contains(st.SealingStopped, "went back") {
 			t.Errorf("%s: status %+v, %v", name, st, err)
 		}
-		f.svc = New(db, s) // a restart forgets
+		f.svc = New(db, s) // a restart forgets, and an operator accepted the change
+		f.resume()
 		f.seal(4)
 
 		f.clean(name + ": rewritten chain without an anchor")
@@ -789,11 +792,125 @@ func TestStoppedStateIsShared(t *testing.T) {
 	if !strings.Contains(stopped(), "went back") {
 		t.Errorf("a server without workers says %q", stopped())
 	}
-	if n, err := New(db, signer(t, 1)).Seal(ctx, 0); n == 0 || err != nil { // a restart accepts the change
-		t.Errorf("sealed %d, %v", n, err)
+	for range 2 { // neither starting nor adding a server clears the alarm
+		if n, err := New(db, signer(t, 1)).Seal(ctx, 0); n != 0 || err != nil {
+			t.Errorf("a new sealer sealed %d, %v", n, err)
+		}
+	}
+	if stopped() == "" {
+		t.Error("starting a sealer cleared the alarm")
+	}
+
+	if _, err := apiOnly.ResumeSealing(ctx, f.auditor); !domain.IsCode(err, domain.CodeForbidden) {
+		t.Errorf("a tenant resumed sealing: %v", err)
+	}
+	r := f.resume()
+	if r.RememberedSeq != seeded || len(r.RememberedHash) != 64 || r.CurrentSeq != 0 || !strings.Contains(r.Problem, "went back") {
+		t.Errorf("%+v", r)
 	}
 	if stopped() != "" {
-		t.Errorf("after a restart: %q", stopped())
+		t.Errorf("after resuming: %q", stopped())
+	}
+	// The sealers that were running accept it too, each with its own memory.
+	if n, err := quiet.Seal(ctx, 0); n != seeded+1 || err != nil {
+		t.Errorf("sealed %d, %v", n, err)
+	}
+	f.post()
+	f.seal(0)
+	f.clean("resumed")
+	if stopped() != "" {
+		t.Errorf("stopped again: %q", stopped())
+	}
+	page, err := f.svc.ListEvents(ctx, f.auditor, domain.EventFilter{Type: "audit.resumed"})
+	if err != nil || len(page.Data) != 1 || page.Data[0].ActorID != "operator" || !strings.Contains(string(page.Data[0].Payload), r.RememberedHash) {
+		t.Errorf("%+v, %v", page.Data, err)
+	}
+	if _, err := f.svc.ResumeSealing(ctx, domain.Actor{Operator: true, WorkspaceID: f.ws}); !domain.IsCode(err, domain.CodeInvalidState) {
+		t.Errorf("resumed twice: %v", err)
+	}
+
+	// Accepting one change does not accept the next.
+	f.tamper(`DELETE FROM lf.checkpoints WHERE workspace_id = $1`, f.ws)
+	f.tamper(`DELETE FROM lf.chain_heads WHERE workspace_id = $1`, f.ws)
+	f.tamper(`UPDATE lf.events SET seq = NULL, hash = NULL, prev_hash = NULL WHERE workspace_id = $1`, f.ws)
+	if n := f.seal(0); n != 0 || stopped() == "" {
+		t.Errorf("a second rewrite: sealed %d, stopped %q", n, stopped())
+	}
+}
+
+func (f *fixture) resume() domain.SealingResume {
+	f.t.Helper()
+	r, err := f.svc.ResumeSealing(ctx, domain.Actor{Operator: true, WorkspaceID: f.ws})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return r
+}
+
+func TestOnlyAServerWithTheKeyContinuesASignedChain(t *testing.T) {
+	db := storetest.New(t)
+	f := newFixture(t, db, signer(t, 1))
+	f.seal(0)
+	keyless := New(db, nil)
+	f.post()
+	f.tamper(`UPDATE lf.events SET occurred_at = occurred_at - interval '1 hour' WHERE workspace_id = $1 AND seq IS NULL`, f.ws)
+	if n, err := keyless.Seal(ctx, 0); n != 0 || err != nil {
+		t.Errorf("a sealer without a key sealed %d, %v", n, err)
+	}
+	if st, err := keyless.Status(ctx, f.auditor); err != nil || !strings.Contains(st.SealingWaits, "LF_SIGNING_KEY") || st.SealingStopped != "" {
+		t.Errorf("%+v, %v", st, err)
+	}
+	if n := f.seal(0); n != 1 {
+		t.Errorf("sealed %d", n)
+	}
+	if st, err := keyless.Status(ctx, f.auditor); err != nil || st.SealingWaits != "" {
+		t.Errorf("%+v, %v", st, err)
+	}
+	other := newFixture(t, db, nil)
+	if n, err := keyless.Seal(ctx, 0); n != seeded || err != nil {
+		t.Errorf("sealed %d events of a chain without signatures, %v", n, err)
+	}
+	other.clean("no key anywhere")
+}
+
+func TestSigningIsAnnouncedUntilItWorks(t *testing.T) {
+	db := storetest.New(t)
+	f := newFixture(t, db, nil)
+	f.seal(0)
+	keyed := New(db, signer(t, 1))
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('lf_seal:' || $1, 0))`, f.ws); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := keyed.Seal(ctx, 0); n != 0 || err != nil {
+		t.Errorf("sealed %d under another sealer's lock, %v", n, err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := keyed.Seal(ctx, 0); n != 1 || err != nil {
+		t.Errorf("sealed %d, %v", n, err)
+	}
+	f.svc = keyed
+	f.clean("signing started")
+}
+
+func TestSignaturesRemovedAfterTheAnnouncement(t *testing.T) {
+	f := newFixture(t, storetest.New(t), nil)
+	f.seal(0)
+	f.svc = New(f.db, signer(t, 1))
+	for range 3 {
+		f.seal(0)
+		f.post()
+	}
+	f.seal(0)
+	f.clean("signed")
+	f.tamper(`UPDATE lf.checkpoints SET signature = NULL, key_id = NULL WHERE workspace_id = $1 AND from_seq IN ($2::bigint, $2::bigint + 1)`, f.ws, seeded+1)
+	if r := f.verify(); r.OK || r.Findings[0].Kind != "checkpoint_unsigned" {
+		t.Errorf("%+v", r)
 	}
 }
 

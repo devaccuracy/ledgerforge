@@ -243,8 +243,21 @@ type AuditStatus struct {
 	LastCheckpoint *Checkpoint `json:"last_checkpoint,omitempty"`
 	// SealingStopped says why the sealer refuses to seal the workspace, if it does.
 	SealingStopped string `json:"sealing_stopped,omitempty"`
-	SigningKeyID   string `json:"signing_key_id,omitempty"`
-	PublicKey      string `json:"public_key,omitempty"` // base64 Ed25519
+	// SealingWaits says what keeps events unsealed although nothing is wrong with the chain.
+	SealingWaits string `json:"sealing_waits,omitempty"`
+	SigningKeyID string `json:"signing_key_id,omitempty"`
+	PublicKey    string `json:"public_key,omitempty"` // base64 Ed25519
+}
+
+// SealingResume is what an operator accepted: the chain a sealer remembered, and the one the
+// database had instead. A seq of 0 means no sealed event.
+type SealingResume struct {
+	Problem        string    `json:"problem"`
+	StoppedAt      time.Time `json:"stopped_at"`
+	RememberedSeq  int64     `json:"remembered_seq"`
+	RememberedHash string    `json:"remembered_hash"`
+	CurrentSeq     int64     `json:"current_seq"`
+	CurrentHash    string    `json:"current_hash"`
 }
 
 type Finding struct {
@@ -290,6 +303,9 @@ type AuditService interface {
 	TransferReceipts(ctx context.Context, a Actor, transferID string) ([]Receipt, error)
 	// Seal chains events that have not been sealed yet, for every workspace.
 	Seal(ctx context.Context, batch int) (int, error)
+	// ResumeSealing accepts the chain as the database has it now, for operators only. It fails
+	// with invalid_state if sealing is not stopped.
+	ResumeSealing(ctx context.Context, operator Actor) (SealingResume, error)
 }
 
 type CreateWebhook struct {

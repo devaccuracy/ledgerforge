@@ -295,11 +295,14 @@ CREATE TABLE lf.chain_heads (
     hash         bytea NOT NULL
 );
 
--- Workspaces whose chain a running sealer found changed, so that every server can report it.
+-- Workspaces whose chain a running sealer found changed, with the chain head it remembered.
+-- Every sealer honours a stop, and only `ledgerforge audit resume` removes it.
 CREATE TABLE lf.sealing_stops (
-    workspace_id text PRIMARY KEY REFERENCES lf.workspaces(id),
-    problem      text NOT NULL,
-    stopped_at   timestamptz NOT NULL DEFAULT now()
+    workspace_id    text PRIMARY KEY REFERENCES lf.workspaces(id),
+    problem         text NOT NULL,
+    remembered_seq  bigint NOT NULL,
+    remembered_hash bytea NOT NULL,
+    stopped_at      timestamptz NOT NULL DEFAULT now()
 );
 
 CREATE TABLE lf.checkpoints (

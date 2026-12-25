@@ -221,15 +221,22 @@ step the ancestor nearest the root is reported:
   - scheduling fields the workers keep for themselves, such as when to try again
 - **Signing.** With a signing key or trusted key configured, an unsigned checkpoint after a signed one is a
   finding, and so is an unsigned newest checkpoint. A sealer that has a key and finds that a workspace's
-  newest checkpoint is unsigned appends the event `audit.signing_started`, so the next checkpoint is
-  signed. Signed checkpoints after unsigned ones without that event are a finding too. The report gives
-  `signed_from_seq`. **This does not detect a rewrite of everything before that point**, nor of a whole
-  chain whose signatures were all removed before a sealer restarted: it would start signing the result.
-  Only checkpoints kept elsewhere detect that.
-- A running sealer remembers every chain head, from its start on. If the database's chain goes back or
-  changes, it logs an error and stops sealing that workspace, and every server says so in the audit
-  status. A restart accepts the chain as it is then and forgets what was before. The stop itself is a row
-  in the same database, so whoever can change the chain can also remove it; the log line stays.
+  newest checkpoint is unsigned appends the event `audit.signing_started` with `unsigned_to_seq`, so the
+  next checkpoint is signed. Signed checkpoints that follow unsigned ones without an announcement for
+  exactly that point are a finding too. The report gives `signed_from_seq`. **This does not detect a
+  rewrite of everything before that point**, nor of a whole chain whose signatures were all removed while
+  no sealer was running: the next one would start signing the result. Only checkpoints kept elsewhere
+  detect that.
+- **Every server that seals needs the signing key**, that is, every `serve` with workers and every `worker`.
+  A sealer without it seals nothing in a workspace whose newest checkpoint is signed, and logs an error.
+  When events of such a workspace wait for long, `sealing_waits` in the audit status says so.
+- **Stops.** A running sealer remembers every chain head, from its start on. If the database's chain goes
+  back or changes, it logs an error and records a stop. Every sealer honours the stop, also one that starts
+  later, and `sealing_stopped` in the audit status shows it. Only an operator ends it, with
+  `ledgerforge audit resume --workspace ID`, which prints the remembered chain head and the present one and
+  appends them as the event `audit.resumed`. **After restoring a backup on purpose, run that command.**
+  Changes made while no sealer runs are not noticed this way. The stop is a row in the same database, so
+  whoever can change the chain can also remove it; the log line stays.
 - One response has at most 200 receipts and 4 MiB of payloads for a transfer, otherwise 413.
 - Say **tamper-evident**, never tamper-proof. Without an external anchor, someone who can write to the
   database can also rewrite the chain, and a signing key does not prevent it. The docs must say so. An
@@ -312,5 +319,5 @@ and per client address for failed authentication; unset or 0 disables both).
 ## CLI
 
 `serve`, `worker`, `migrate`, `workspace create`, `agent create` (prints a key), `verify`
-(exit 0 clean, 1 findings, 2 could not run, 3 pending only), `audit export`, `receipt verify <file>`
+(exit 0 clean, 1 findings, 2 could not run, 3 pending only), `audit export`, `audit resume`, `receipt verify <file>`
 (offline), `import-v1`, `demo` (seeds a realistic workspace), `version`.

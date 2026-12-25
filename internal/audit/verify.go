@@ -243,9 +243,9 @@ var moneyChecks = []struct{ kind, sql string }{
 		) AS x(what, want, got, ok)
 		WHERE t.workspace_id = $1 AND x.ok IS NOT TRUE
 		UNION ALL
-		SELECT ad.id, coalesce(ad.transfer_id, 'a transfer'), 'none', 'the admission allowed a transfer that does not exist'
-		FROM lf.admissions ad WHERE ad.workspace_id = $1 AND ad.decision <> 'denied'
-		  AND NOT EXISTS (SELECT 1 FROM lf.transfers t WHERE t.id = ad.transfer_id)`},
+		SELECT ad.id, coalesce(ad.transfer_id, 'a transfer'), coalesce(t.admission_id, 'none'), 'the admission allowed a transfer that does not exist or was admitted by another one'
+		FROM lf.admissions ad LEFT JOIN lf.transfers t ON t.id = ad.transfer_id
+		WHERE ad.workspace_id = $1 AND ad.decision <> 'denied' AND t.admission_id IS DISTINCT FROM ad.id`},
 	{"capture", `
 		SELECT c.transfer_id, 'a transfer', 'none', 'capture ' || c.reference || ' belongs to a transfer that does not exist'
 		FROM lf.captures c WHERE c.workspace_id = $1 AND NOT EXISTS (SELECT 1 FROM lf.transfers t WHERE t.id = c.transfer_id) ORDER BY 1`},
@@ -690,7 +690,6 @@ func (v *verifier) chain() error {
 		covered      int64 // to_seq of the previous checkpoint
 		batch        []sealedHash
 		lastUnsigned int64 // to_seq of the last checkpoint without a signature
-		announced    bool
 		signed       bool
 		strangers    = map[string]bool{}
 	)
@@ -722,7 +721,6 @@ func (v *verifier) chain() error {
 		}
 		lastSeq, lastHash = seq, hash
 		batch = append(batch, sealedHash{seq, stored})
-		announced = announced || ev.Type == store.EventSigningStarted
 		if from == nil {
 			continue
 		}
@@ -778,13 +776,14 @@ func (v *verifier) chain() error {
 	case !signed && lastUnsigned > 0 && len(v.svc.trusted) > 0:
 		v.out.add("checkpoint_unsigned", checkpointName(lastUnsigned), "a signature", "none",
 			"this server has a key but the newest checkpoint is not signed; if signing was just switched on, a sealer with the key signs the next one when it starts")
-	case signed && v.signedFrom > 1 && !announced:
-		// The sealer writes the announcement into the batch it signs, or right behind it.
-		if err := v.tx.QueryRow(v.ctx, `SELECT EXISTS (SELECT 1 FROM lf.events WHERE workspace_id = $1 AND type = $2)`, v.ws, store.EventSigningStarted).Scan(&announced); err != nil {
+	case signed && v.signedFrom > 1:
+		// The sealer writes the announcement in the transaction of the first signed checkpoint.
+		announced, err := v.announcedAfter(v.signedFrom - 1)
+		if err != nil {
 			return err
 		}
 		if !announced {
-			v.out.add("checkpoint_unsigned", checkpointName(v.signedFrom-1), "a signature", "none", "no event says that signing started here, so earlier signatures were removed")
+			v.out.add("checkpoint_unsigned", checkpointName(v.signedFrom-1), "a signature", "none", "no event says that signing started after event %d, so earlier signatures were removed", v.signedFrom-1)
 		}
 	}
 	var headSeq int64
@@ -797,6 +796,24 @@ func (v *verifier) chain() error {
 		v.out.add("chain_head", v.ws, fmt.Sprintf("%d %x", lastSeq, lastHash), fmt.Sprintf("%d %x", headSeq, head), "the stored chain head is not the last sealed event")
 	}
 	return nil
+}
+
+// announcedAfter looks for an audit.signing_started event that names seq as the last unsigned one.
+func (v *verifier) announcedAfter(seq int64) (found bool, err error) {
+	rows, err := v.tx.Query(v.ctx, `SELECT payload::text FROM lf.events
+		WHERE workspace_id = $1 AND subject_type = 'audit' AND type = $2`, v.ws, store.EventSigningStarted)
+	if err != nil {
+		return false, err
+	}
+	var payload string
+	_, err = pgx.ForEachRow(rows, []any{&payload}, func() error {
+		var p struct {
+			UnsignedToSeq int64 `json:"unsigned_to_seq"`
+		}
+		found = found || json.Unmarshal([]byte(payload), &p) == nil && p.UnsignedToSeq == seq
+		return nil
+	})
+	return found, err
 }
 
 func checkpointName(toSeq int64) string { return "checkpoint " + strconv.FormatInt(toSeq, 10) }
