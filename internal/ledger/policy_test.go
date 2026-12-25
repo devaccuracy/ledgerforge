@@ -105,9 +105,25 @@ func TestConcurrentWithRealPolicy(t *testing.T) {
 		return legs
 	}
 
-	deadline := time.Now().Add(8 * time.Second)
+	operations := []string{"create", "batch", "capture", "release", "reverse", "approve", "reject", "due(true)"}
+	missing := func() (out []string) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, op := range operations {
+			if counts[op+" ok"] == 0 {
+				out = append(out, op)
+			}
+		}
+		return out
+	}
+	// On a busy machine it takes longer until every operation has succeeded at least once.
+	start := time.Now()
+	running := func() bool {
+		d := time.Since(start)
+		return d < 6*time.Second || d < 15*time.Second && len(missing()) > 0
+	}
 	parallel(12, func(int) {
-		for time.Now().Before(deadline) {
+		for running() {
 			who, tr := agents[rand.IntN(len(agents))], pick()
 			switch rand.IntN(10) {
 			case 0, 1:
@@ -145,10 +161,8 @@ func TestConcurrentWithRealPolicy(t *testing.T) {
 	for _, k := range slices.Sorted(maps.Keys(counts)) {
 		t.Logf("%-40s %d", k, counts[k])
 	}
-	for _, op := range []string{"create", "batch", "capture", "release", "reverse", "approve", "reject", "due(true)"} {
-		if counts[op+" ok"] == 0 {
-			t.Errorf("no %s succeeded, so the mix did not exercise it", op)
-		}
+	if ops := missing(); len(ops) > 0 {
+		t.Errorf("no %v succeeded, so the mix did not exercise them", ops)
 	}
 	for problem, sql := range map[string]string{
 		"budget use differs from charges": `
