@@ -151,6 +151,7 @@ CREATE TABLE lf.transfers (
 );
 CREATE INDEX transfers_recent ON lf.transfers (workspace_id, id DESC);
 CREATE INDEX transfers_by_status ON lf.transfers (workspace_id, status, id DESC);
+CREATE INDEX transfers_by_initiator ON lf.transfers (workspace_id, initiated_by, id DESC);
 CREATE INDEX transfers_due ON lf.transfers (execute_at) WHERE status = 'scheduled';
 CREATE INDEX transfers_expiring ON lf.transfers (expires_at) WHERE status IN ('held','awaiting_approval');
 
@@ -258,6 +259,7 @@ CREATE TABLE lf.approvals (
     CHECK (decided_by IS NULL OR decided_by <> requested_by)
 );
 CREATE INDEX approvals_inbox ON lf.approvals (workspace_id, status, id DESC);
+CREATE INDEX approvals_expiring ON lf.approvals (expires_at) WHERE status = 'pending';
 
 -- Append-only journal of every state change. payload is json, not jsonb, because the
 -- exact stored bytes are what the audit chain hashes. The sealer alone sets seq and hashes.
@@ -417,7 +419,7 @@ GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA lf TO lf_tenant;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA lf TO lf_tenant;
 GRANT DELETE ON lf.policies TO lf_tenant;
 REVOKE INSERT ON lf.workspaces FROM lf_tenant;
-REVOKE UPDATE ON lf.entries, lf.checkpoints, lf.chain_heads FROM lf_tenant;
+REVOKE UPDATE ON lf.entries, lf.captures, lf.checkpoints, lf.chain_heads FROM lf_tenant;
 REVOKE INSERT ON lf.checkpoints, lf.chain_heads FROM lf_tenant;
 
 DO $$

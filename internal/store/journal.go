@@ -63,6 +63,7 @@ func NewID(prefix string) string {
 
 // Event types. Payloads are the resulting resource unless noted.
 const (
+	EventAssetCreated      = "asset.created"
 	EventLedgerCreated     = "ledger.created"
 	EventAccountCreated    = "account.created"
 	EventAccountUpdated    = "account.updated"
@@ -79,23 +80,33 @@ const (
 	EventApprovalApproved  = "approval.approved"
 	EventApprovalRejected  = "approval.rejected"
 	EventApprovalExpired   = "approval.expired"
+	EventApprovalCanceled  = "approval.canceled"
 	EventPolicyUpdated     = "policy.updated"
 	EventPolicyDeleted     = "policy.deleted"
 	EventPolicyDenied      = "policy.denied"
 	EventAgentCreated      = "agent.created"
+	EventAgentUpdated      = "agent.updated"
 	EventAgentFrozen       = "agent.frozen"
 	EventAgentUnfrozen     = "agent.unfrozen"
 	EventAgentRevoked      = "agent.revoked"
 	EventKeyCreated        = "key.created"
 	EventKeyRevoked        = "key.revoked"
+	EventWorkspaceCreated  = "workspace.created"
 	EventWorkspaceHalted   = "workspace.halted"
 	EventWorkspaceResumed  = "workspace.resumed"
+	EventWebhookCreated    = "webhook.created"
+	EventWebhookUpdated    = "webhook.updated"
 )
 
 // Append journals an event in the caller's transaction, so an event exists exactly when the
 // change it describes commits. The audit sealer hashes the stored payload bytes later.
 // Payloads must never contain secrets.
 func Append(ctx context.Context, tx pgx.Tx, workspaceID, eventType, subjectID, actorID string, payload any) (domain.Event, error) {
+	return AppendAt(ctx, tx, workspaceID, eventType, subjectID, actorID, payload, Now())
+}
+
+// AppendAt is Append for an event whose time must equal a time stored with the change.
+func AppendAt(ctx context.Context, tx pgx.Tx, workspaceID, eventType, subjectID, actorID string, payload any, at time.Time) (domain.Event, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return domain.Event{}, fmt.Errorf("encode %s event: %w", eventType, err)
@@ -103,7 +114,7 @@ func Append(ctx context.Context, tx pgx.Tx, workspaceID, eventType, subjectID, a
 	subjectType, _, _ := strings.Cut(eventType, ".")
 	ev := domain.Event{
 		ID: NewID(PrefixEvent), Type: eventType, SubjectType: subjectType, SubjectID: subjectID,
-		ActorID: actorID, Payload: body, OccurredAt: Now(),
+		ActorID: actorID, Payload: body, OccurredAt: at,
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO lf.events (id, workspace_id, type, subject_type, subject_id, actor_id, payload, occurred_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7::text::json, $8)`,
