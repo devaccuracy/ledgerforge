@@ -78,6 +78,9 @@ decision was right.
 
 - The database login must own its database and have `CREATEROLE`; it need not be a superuser. `migrate` creates one role
   per database, named `lf_tenant_...`. Dropping the database leaves that role behind, so drop it as well.
+- `pg_dump` and `pg_restore --no-owner --role=LOGIN` work, also to another server. There the restore reports that the
+  `lf_tenant_...` role does not exist. Run `ledgerforge migrate` afterwards, which creates it with its grants, and then
+  `ledgerforge verify`.
 - Connect directly to PostgreSQL. Connection poolers such as PgBouncer have not been tested.
 - A server that stalls in the middle of a payment can delay other payments, a freeze or a halt by about 10 seconds, until
   PostgreSQL ends its session.
