@@ -271,11 +271,18 @@ Base path `/v2`. `Authorization: Bearer <key>`. Request bodies are at most 1 MiB
 fields are rejected. Lists take `limit` and `cursor` and return `{"data":[],"next_cursor":""}`.
 
 Errors are `{"error":{"code","message","details","request_id"}}`. Status: 400 malformed, 401, 403
-scopes and policy, 404, 409 conflicts and wrong state, 422 funds and limits on holds, 429, 500.
+scopes and policy, 404, 405 with `Allow`, 409 conflicts and wrong state, 413 too much data, 422 funds and
+limits on holds, 429 and 503 with `Retry-After`, 500.
+
+Every request has a deadline: 15 seconds, or 30 for a batch, 60 for receipts and 270 for verification;
+`/readyz` answers within 2. If the database cannot be reached, has no free connection, or does not answer
+or grant a lock in time, the answer is 503 `unavailable`. Its message says whether nothing was changed or
+the outcome is not known. A request with a `reference` can be repeated with the same one in either case.
 
 | Method and path | Scope | Service call |
 | --- | --- | --- |
 | GET /healthz, GET /readyz | none | readyz checks the database |
+| GET /metrics | operator | Prometheus text, see Metrics |
 | GET /v2/me | any | the principal, its effective policy and budgets |
 | GET /v2/workspace; POST /v2/workspace/halt, /resume | any; agents:manage | halt body `{"reason"}` |
 | GET /v2/assets; PUT /v2/assets/{code} | ledger:read; ledger:write | body `{"scale"}` |
@@ -308,6 +315,15 @@ approved a payment.
 An operator without `Act-As` can administer a workspace, freeze and halt, but cannot create or capture
 transfers or decide approvals: each belongs to a principal, so the audit trail always names one.
 
+### Metrics
+
+`GET /metrics` has request counts by method, route pattern and status, a latency histogram per route, use of
+the connection pool, `ledgerforge_database_up`, and the work that is waiting: unsealed events and the age of
+the oldest, workspaces where sealing stopped, overdue transfers by kind (`scheduled`, `held`, `approval`), and
+deliveries pending for enabled webhook endpoints and the age of the oldest. Request and pool values are of
+the server that answers; the others are of the whole deployment and the same on every server. Counts of
+waiting work stop at 10,000, so that a scrape stays cheap. No label names a workspace, principal or account.
+
 ## MCP
 
 Same credential, scopes and policy as HTTP, by calling the same services. Read tools: whoami with
@@ -327,14 +343,11 @@ that `verify` and `receipt verify` also accept, such as keys retired by rotation
 and per client address for failed authentication; unset or 0 disables both).
 `ledgerforge serve` migrates, serves HTTP and runs the workers. `--no-workers` and `ledgerforge worker` split them.
 
-### Database access
+An environment variable that starts with `LF_` and is not known is named in a warning at startup.
 
-The login needs to own the database and to have CREATEROLE; it need not be a superuser. Requests run as
-a role that row-level security applies to. Every database has its own, named in `public.lf_tenant_role`,
-so deployments that share a server cannot read each other's data if they use different logins. `migrate`
-creates the role, creates it again after a restore, gives a copied database a new one, and repairs its
-grants. It also revokes CONNECT on the database from PUBLIC: grant it by name to any other login that
-needs it, such as one for backups. Dropping a database leaves its role behind.
+**Clocks.** All servers must have synchronised clocks (NTP). Budget windows, schedules, and the expiry of
+holds, approvals and keys use the clock of the server that handles the request, not the database's, so a
+server whose clock is wrong charges the wrong hour or day and expires things too early or too late.
 
 ## CLI
 
