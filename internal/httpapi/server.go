@@ -17,6 +17,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -61,6 +62,7 @@ type server struct {
 	known           *keySet
 	stats           *requestStats
 	mux             *http.ServeMux
+	noAddress       sync.Once // warns that ClientIPHeader does not arrive
 }
 
 // New returns the complete HTTP API.

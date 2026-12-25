@@ -131,6 +131,52 @@ func TestServeAppliesItsOptions(t *testing.T) {
 	open.do("GET", "/v2/operator/workspaces", "", 200)
 }
 
+// The address on the internet refuses the operator, and only it believes the host's header.
+func TestServeKeepsTheOperatorPrivate(t *testing.T) {
+	c := newCLI()
+	c.fake.Key("all", domain.AllScopes...)
+	a := &app{open: func(context.Context, config) (services, error) {
+		return services{ledger: c.fake, agents: c.fake, audit: c.fake, webhooks: c.fake,
+			ready:   func(context.Context) error { return nil },
+			migrate: func(context.Context) ([]string, error) { return nil, nil }, close: func() {}}, nil
+	}}
+	public := startServeWith(t, map[string]string{"LF_DATABASE_URL": "x", "LF_OPERATOR_TOKEN": testOperatorToken, "LF_OPERATOR_LISTEN": "127.0.0.1:0",
+		"LF_CLIENT_IP_HEADER": "X-Host-Client", "LF_RATE_LIMIT_RPS": "0.001"}, a)
+	private := ""
+	for line := range strings.Lines(a.stderr.(*syncBuffer).String()) {
+		var entry struct{ Msg, Address string }
+		if json.Unmarshal([]byte(line), &entry) == nil && entry.Msg == "listening for the operator" {
+			private = "http://" + entry.Address
+		}
+	}
+	get := func(base, path, token, address string, want int) {
+		t.Helper()
+		r, err := http.NewRequest("GET", base+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("X-Host-Client", address)
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("GET %s%s from %s = %d, want %d", base, path, address, resp.StatusCode, want)
+		}
+	}
+	get(public, "/v2/operator/workspaces", testOperatorToken, "203.0.113.1", 401)
+	get(public, "/metrics", testOperatorToken, "203.0.113.2", 401)
+	get(public, "/v2/me", "wrong", "203.0.113.2", 429)
+	get(private, "/v2/operator/workspaces", testOperatorToken, "203.0.113.1", 200)
+	// The private address goes by the connection, whatever the header says.
+	get(private, "/v2/me", "wrong", "203.0.113.3", 401)
+	get(private, "/v2/me", "wrong", "203.0.113.4", 429)
+	get(public, "/v2/me", "all", "203.0.113.5", 200)
+	get(private, "/v2/me", "all", "203.0.113.5", 429) // one limit for both addresses
+}
+
 // The real server on a real database: the operator token, MCP and all three workers. While a
 // webhook endpoint hangs, scheduled transfers must still run and events must still be sealed.
 func TestServeEndToEnd(t *testing.T) {

@@ -128,15 +128,15 @@ func (s *server) clientAddress(r *http.Request) string {
 	if s.ClientIPHeader == "" {
 		return clientAddress(r.RemoteAddr)
 	}
-	values := r.Header.Values(s.ClientIPHeader)
-	if len(values) != 1 {
-		return "unknown"
+	if values := r.Header.Values(s.ClientIPHeader); len(values) == 1 {
+		if addr, err := netip.ParseAddr(strings.TrimSpace(values[0])); err == nil {
+			return network(addr)
+		}
 	}
-	addr, err := netip.ParseAddr(strings.TrimSpace(values[0]))
-	if err != nil {
-		return "unknown"
-	}
-	return network(addr)
+	s.noAddress.Do(func() {
+		s.Logger.Warn("a request came without a usable address in the client address header; such callers share one limit", "header", s.ClientIPHeader)
+	})
+	return "unknown"
 }
 
 func clientAddress(remote string) string {
