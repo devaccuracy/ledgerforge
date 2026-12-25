@@ -1,0 +1,59 @@
+# Started by hand only. Runs all checks and, if a version is given, builds that tag and creates a draft
+# release, which a person then reviews and publishes.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: An existing tag such as v2.0.0. Leave empty to run only the checks.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.version && format('refs/tags/{0}', inputs.version) || github.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: make test-db
+      - run: timeout 60 sh -c 'until docker exec lfv2-pg pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done'
+      - run: make check
+      - run: make test-system
+
+  draft:
+    needs: check
+    if: inputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # to create the draft release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.version }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build the archives
+        env:
+          VERSION: ${{ inputs.version }}
+        run: scripts/release.sh "$VERSION"
+      - name: Create the draft release
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$VERSION" "dist/$VERSION"/* --draft --verify-tag --title "LedgerForge $VERSION" \
+            --notes "See [CHANGELOG.md](https://github.com/devaccuracy/ledgerforge/blob/$VERSION/CHANGELOG.md)."
