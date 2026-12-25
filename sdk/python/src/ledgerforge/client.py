@@ -462,11 +462,11 @@ class Policies(_Resource):
     def get(self, agent_id: str) -> t.Policy:
         return self._http.get(_path("agents", agent_id, "policy"), want="principal_id")
 
-    def put(self, agent_id: str, document: t.PolicyDocument) -> t.Policy:
+    def put(self, agent_id: str, document: t.PutPolicy) -> t.Policy:
         return self._http.send("PUT", _path("agents", agent_id, "policy"), body=document, want="principal_id")[0]
 
-    def delete(self, agent_id: str) -> None:
-        self._http.send("DELETE", _path("agents", agent_id, "policy"), want=None)
+    def delete(self, agent_id: str, *, expected_version: int | None = None) -> None:
+        self._http.send("DELETE", _path("agents", agent_id, "policy"), query={"expected_version": expected_version}, want=None)
 
     def effective(self, agent_id: str) -> t.EffectivePolicy:
         """What the agent may really do after its ancestors' policies, with remaining budgets."""

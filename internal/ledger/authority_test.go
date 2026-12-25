@@ -126,7 +126,7 @@ func TestScheduledPaymentsOfPeople(t *testing.T) {
 	must(t, err)
 	_, err = engine.RevokePrincipal(e.ctx, op, revoked.InitiatedBy)
 	must(t, err)
-	_, err = engine.PutPolicy(e.ctx, op, limited.InitiatedBy, domain.PolicyDocument{Rules: []domain.Rule{{Asset: "USD", MaxTransfer: amt(4)}}})
+	_, err = engine.PutPolicy(e.ctx, op, limited.InitiatedBy, domain.PolicyDocument{Rules: []domain.Rule{{Asset: "USD", MaxTransfer: amt(4)}}}, nil)
 	must(t, err)
 	e.elapse()
 	_, err = svc.RunDue(e.ctx, 10)

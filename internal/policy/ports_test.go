@@ -100,7 +100,7 @@ func TestBatchesDoNotDeadlock(t *testing.T) {
 		})
 	}
 	for _, change := range []func() error{
-		func() error { _, err := f.s.PutPolicy(f.ctx, f.op, root.Principal.ID, doc); return err },
+		func() error { _, err := f.s.PutPolicy(f.ctx, f.op, root.Principal.ID, doc, nil); return err },
 		func() error {
 			if _, err := f.s.FreezePrincipal(f.ctx, f.op, kids[0].Principal.ID, ""); err != nil {
 				return err

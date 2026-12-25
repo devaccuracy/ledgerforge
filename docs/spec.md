@@ -164,6 +164,9 @@ step the ancestor nearest the root is reported:
 - A child policy may only narrow: every limit at most its parent's effective limit, every list
   a subset, no new asset. Otherwise `policy_exceeds_parent` (422) naming the field. Tightening a
   parent later is always allowed, because evaluation intersects anyway.
+- Each save raises a policy's `version` by one. A change may name the `expected_version` it is based on, in the
+  body of PUT or the query of DELETE; 0 means that no policy exists. If another one is in force, the change is
+  refused with `version_conflict` (409) and `current_version`. Without it, the last save wins.
 - `approval_ttl_seconds` defaults to 86400 and is capped at 30 days. The smallest on the path applies.
 
 ### Approvals

@@ -12,7 +12,7 @@ export type Scope =
 export type ErrorCode =
   | "invalid_request" | "unauthenticated" | "forbidden" | "not_found" | "conflict" | "rate_limited"
   | "payload_too_large" | "internal" | "unavailable" | "insufficient_funds" | "asset_mismatch"
-  | "account_not_open" | "reference_conflict" | "invalid_state" | "capture_exceeds_hold"
+  | "account_not_open" | "reference_conflict" | "version_conflict" | "invalid_state" | "capture_exceeds_hold"
   | "reversal_exceeds_posted" | "policy_denied" | "policy_frozen" | "policy_workspace_halted"
   | "policy_asset_not_allowed" | "policy_account_not_allowed" | "policy_intent_required"
   | "policy_max_transfer_exceeded" | "policy_hourly_limit_exceeded" | "policy_daily_limit_exceeded"
@@ -126,6 +126,9 @@ export interface PolicyDocument {
   rules: Rule[]; deny_all?: boolean; source_accounts?: string[]; destination_accounts?: string[];
   source_ledgers?: string[]; destination_ledgers?: string[]; require_intent?: boolean;
 }
+/** The version a change is based on; 0 if no policy exists. Otherwise it is refused with `version_conflict`. */
+export interface PolicyVersion { expected_version?: number }
+export interface PutPolicy extends PolicyDocument, PolicyVersion {}
 export interface Policy { principal_id: string; version: number; document: PolicyDocument; updated_by: string; updated_at: Time }
 export interface BudgetWindow {
   principal_id: string; asset: string; window: "hour" | "day" | "lifetime"; limit?: Amount; used: Amount;

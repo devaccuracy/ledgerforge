@@ -245,6 +245,12 @@ type PolicyDocument struct {
 	RequireIntent bool `json:"require_intent,omitempty"`
 }
 
+// PutPolicy is the body of a request to save a policy.
+type PutPolicy struct {
+	PolicyDocument
+	ExpectedVersion *int64 `json:"expected_version,omitempty"`
+}
+
 type Policy struct {
 	PrincipalID string         `json:"principal_id"`
 	Version     int64          `json:"version"`

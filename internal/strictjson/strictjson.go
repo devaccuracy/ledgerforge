@@ -238,6 +238,11 @@ func jsonField(t reflect.Type, name string) reflect.Type {
 		if tag == name && tag != "-" && tag != "" {
 			return f.Type
 		}
+		if f.Anonymous && tag == "" && f.Type.Kind() == reflect.Struct { // its fields belong to t
+			if ft := jsonField(f.Type, name); ft != nil {
+				return ft
+			}
+		}
 	}
 	return nil
 }

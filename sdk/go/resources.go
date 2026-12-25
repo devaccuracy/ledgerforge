@@ -5,6 +5,7 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 )
 
@@ -204,14 +205,26 @@ func (s *Policies) Get(ctx context.Context, agentID string) (Policy, error) {
 }
 
 func (s *Policies) Put(ctx context.Context, agentID string, doc PolicyDocument) (Policy, error) {
-	if doc.Rules == nil {
-		doc.Rules = []Rule{}
+	return s.PutVersion(ctx, agentID, PutPolicy{PolicyDocument: doc})
+}
+
+// PutVersion is Put that can name the version the change is based on.
+func (s *Policies) PutVersion(ctx context.Context, agentID string, in PutPolicy) (Policy, error) {
+	if in.Rules == nil {
+		in.Rules = []Rule{}
 	}
-	return call[Policy](ctx, s.c, http.MethodPut, path("agents", agentID, "policy"), nil, doc, never, "principal_id")
+	return call[Policy](ctx, s.c, http.MethodPut, path("agents", agentID, "policy"), nil, in, never, "principal_id")
 }
 
 func (s *Policies) Delete(ctx context.Context, agentID string) error {
 	_, err := s.c.send(ctx, http.MethodDelete, path("agents", agentID, "policy"), nil, nil, nil, never, "")
+	return err
+}
+
+// DeleteVersion is Delete that is refused with version_conflict unless expected is in force.
+func (s *Policies) DeleteVersion(ctx context.Context, agentID string, expected int64) error {
+	query := url.Values{"expected_version": {strconv.FormatInt(expected, 10)}}
+	_, err := s.c.send(ctx, http.MethodDelete, path("agents", agentID, "policy"), query, nil, nil, never, "")
 	return err
 }
 

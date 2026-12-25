@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"time"
 
@@ -68,11 +69,34 @@ func loadPolicyTarget(ctx context.Context, tx pgx.Tx, a domain.Actor, principalI
 	return path, requireOwnTree(a, caller, path)
 }
 
-func (s *Service) PutPolicy(ctx context.Context, a domain.Actor, principalID string, doc domain.PolicyDocument) (domain.Policy, error) {
+// checkVersion refuses a change by someone who was looking at another version of the policy. The
+// caller holds the target's exclusive gate and read path behind it, so the answer stays true.
+func checkVersion(path []node, expected *int64) error {
+	if expected == nil {
+		return nil
+	}
+	if *expected < 0 {
+		return domain.Invalid("expected_version must be 0 or more").With("field", "expected_version")
+	}
+	var current int64
+	if p := path[len(path)-1].Policy; p != nil {
+		current = p.Version
+	}
+	if current == *expected {
+		return nil
+	}
+	return domain.E(http.StatusConflict, domain.CodeVersionConflict,
+		"the policy changed since version %d; read it again before you change it", *expected).With("current_version", current)
+}
+
+func (s *Service) PutPolicy(ctx context.Context, a domain.Actor, principalID string, doc domain.PolicyDocument, expectedVersion *int64) (domain.Policy, error) {
 	var out domain.Policy
 	err := s.write(ctx, a, func(tx pgx.Tx) error {
 		path, err := loadPolicyTarget(ctx, tx, a, principalID)
 		if err != nil {
+			return err
+		}
+		if err := checkVersion(path, expectedVersion); err != nil {
 			return err
 		}
 		last := len(path) - 1
@@ -194,13 +218,17 @@ func collectSet(ctx context.Context, q domain.Querier, sql, ws string, names []s
 	return out, err
 }
 
-func (s *Service) DeletePolicy(ctx context.Context, a domain.Actor, principalID string) error {
+func (s *Service) DeletePolicy(ctx context.Context, a domain.Actor, principalID string, expectedVersion *int64) error {
 	return s.write(ctx, a, func(tx pgx.Tx) error {
-		if _, err := loadPolicyTarget(ctx, tx, a, principalID); err != nil {
+		path, err := loadPolicyTarget(ctx, tx, a, principalID)
+		if err != nil {
+			return err
+		}
+		if err := checkVersion(path, expectedVersion); err != nil {
 			return err
 		}
 		var version int64
-		err := tx.QueryRow(ctx, `DELETE FROM lf.policies WHERE workspace_id = $1 AND principal_id = $2 RETURNING version`,
+		err = tx.QueryRow(ctx, `DELETE FROM lf.policies WHERE workspace_id = $1 AND principal_id = $2 RETURNING version`,
 			a.WorkspaceID, principalID).Scan(&version)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.NotFound("policy of", principalID)

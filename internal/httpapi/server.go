@@ -168,6 +168,11 @@ func (c *call) optionalBody(dst any) error {
 	if err := c.noQuery(); err != nil {
 		return err
 	}
+	return c.readOptional(dst)
+}
+
+// readOptional is optionalBody for a route that also takes query parameters.
+func (c *call) readOptional(dst any) error {
 	data, err := readBody(c.w, c.r)
 	if err != nil || len(data) == 0 {
 		return err

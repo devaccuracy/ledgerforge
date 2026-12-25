@@ -298,10 +298,10 @@ func TestPolicyChangeRetriesScheduledTransfers(t *testing.T) {
 	admin := storetest.Actor(t, e.db, e.ws, domain.PrincipalHuman, nil, domain.ScopeAll, domain.ScopeAgentsManage)
 	for name, change := range map[string]func() error{
 		"set": func() error {
-			_, err := engine.PutPolicy(e.ctx, admin, agent.Principal.ID, domain.PolicyDocument{DenyAll: true})
+			_, err := engine.PutPolicy(e.ctx, admin, agent.Principal.ID, domain.PolicyDocument{DenyAll: true}, nil)
 			return err
 		},
-		"delete": func() error { return engine.DeletePolicy(e.ctx, admin, agent.Principal.ID) },
+		"delete": func() error { return engine.DeletePolicy(e.ctx, admin, agent.Principal.ID, nil) },
 	} {
 		if name == "delete" {
 			e.exec(`INSERT INTO lf.policies (principal_id, workspace_id, version, document, updated_by) VALUES ($1, $2, 1, '{"rules":[]}', 'x') ON CONFLICT DO NOTHING`, agent.Principal.ID, e.ws)

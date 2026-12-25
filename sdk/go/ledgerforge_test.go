@@ -138,8 +138,13 @@ func TestEveryMethodCallsItsEndpoint(t *testing.T) {
 		`GET /v2/agents/p1/policy`:                                 func() error { _, err := s.Policies.Get(ctx, "p1"); return err },
 		`PUT /v2/agents/p1/policy {"rules":[]}`:                    func() error { _, err := s.Policies.Put(ctx, "p1", PolicyDocument{}); return err },
 		`DELETE /v2/agents/p1/policy`:                              func() error { s.reset(reply{204, "", nil}); return s.Policies.Delete(ctx, "p1") },
-		`GET /v2/agents/p1/effective-policy`:                       func() error { _, err := s.Policies.Effective(ctx, "p1"); return err },
-		`GET /v2/approvals/x1`:                                     func() error { _, err := s.Approvals.Get(ctx, "x1"); return err },
+		`PUT /v2/agents/p1/policy {"rules":[],"expected_version":0}`: func() error {
+			_, err := s.Policies.PutVersion(ctx, "p1", PutPolicy{ExpectedVersion: new(int64)})
+			return err
+		},
+		`DELETE /v2/agents/p1/policy?expected_version=0`: func() error { s.reset(reply{204, "", nil}); return s.Policies.DeleteVersion(ctx, "p1", 0) },
+		`GET /v2/agents/p1/effective-policy`:             func() error { _, err := s.Policies.Effective(ctx, "p1"); return err },
+		`GET /v2/approvals/x1`:                           func() error { _, err := s.Approvals.Get(ctx, "x1"); return err },
 		`GET /v2/approvals?requested_by=p1&status=pending`: func() error {
 			_, err := s.Approvals.List(ctx, ApprovalFilter{Status: "pending", RequestedBy: "p1"})
 			return err

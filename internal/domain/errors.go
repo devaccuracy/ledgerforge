@@ -24,6 +24,7 @@ const (
 	CodeAssetMismatch         Code = "asset_mismatch"
 	CodeAccountNotOpen        Code = "account_not_open"
 	CodeReferenceConflict     Code = "reference_conflict"
+	CodeVersionConflict       Code = "version_conflict"
 	CodeInvalidState          Code = "invalid_state"
 	CodeCaptureExceedsHold    Code = "capture_exceeds_hold"
 	CodeReversalExceedsPosted Code = "reversal_exceeds_posted"

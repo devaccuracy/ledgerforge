@@ -160,8 +160,11 @@ var routeCases = []routeCase{
 	{route: "DELETE /v2/keys/{id}", target: "/v2/keys/key_1", status: 200, method: "RevokeKey", args: []any{"key_1"}},
 	{route: "GET /v2/agents/{id}/policy", target: "/v2/agents/prn_1/policy", status: 200, method: "GetPolicy", args: []any{"prn_1"}},
 	{route: "PUT /v2/agents/{id}/policy", target: "/v2/agents/prn_1/policy", body: `{"rules":[],"require_intent":true}`, status: 200, method: "PutPolicy",
-		args: []any{"prn_1", domain.PolicyDocument{Rules: []domain.Rule{}, RequireIntent: true}}},
-	{route: "DELETE /v2/agents/{id}/policy", target: "/v2/agents/prn_1/policy", status: 204, method: "DeletePolicy", args: []any{"prn_1"}},
+		args: []any{"prn_1", domain.PolicyDocument{Rules: []domain.Rule{}, RequireIntent: true}, (*int64)(nil)}},
+	{route: "PUT /v2/agents/{id}/policy", target: "/v2/agents/prn_1/policy", body: `{"rules":[],"expected_version":0}`, status: 200, method: "PutPolicy",
+		args: []any{"prn_1", domain.PolicyDocument{Rules: []domain.Rule{}}, new(int64)}},
+	{route: "DELETE /v2/agents/{id}/policy", target: "/v2/agents/prn_1/policy", status: 204, method: "DeletePolicy", args: []any{"prn_1", (*int64)(nil)}},
+	{route: "DELETE /v2/agents/{id}/policy", target: "/v2/agents/prn_1/policy?expected_version=3", status: 204, method: "DeletePolicy", args: []any{"prn_1", new(int64(3))}},
 	{route: "GET /v2/agents/{id}/effective-policy", target: "/v2/agents/prn_1/effective-policy", status: 200, method: "EffectivePolicy", args: []any{"prn_1"}, noScope: true},
 	{route: "GET /v2/admissions", target: "/v2/admissions?principal_id=p&decision=denied", status: 200, method: "ListAdmissions",
 		args: []any{domain.AdmissionFilter{PrincipalID: "p", Decision: domain.DecisionDenied}}},
@@ -205,6 +208,7 @@ func TestEveryRouteIsCovered(t *testing.T) {
 	}
 	want := Routes()
 	slices.Sort(covered)
+	covered = slices.Compact(covered)
 	slices.Sort(want)
 	if !slices.Equal(covered, want) {
 		t.Errorf("route cases and routes differ:\n%v\n%v", covered, want)

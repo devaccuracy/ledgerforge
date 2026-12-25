@@ -24,6 +24,7 @@ var nextSteps = map[domain.Code]string{
 	domain.CodeAssetMismatch:         "Use get_account to see each account's asset, and pay between accounts that share one.",
 	domain.CodeAccountNotOpen:        "This account accepts no payments now; choose another account or ask a person.",
 	domain.CodeReferenceConflict:     "This reference already belongs to a different payment; look it up with get_transfer and ref:<reference>, and use a new reference only for a new payment.",
+	domain.CodeVersionConflict:       "Someone changed this in the meantime; read the current version, then decide whether your change is still needed.",
 	domain.CodeInvalidState:          "Call get_transfer to see the current status, because this action is no longer possible in it.",
 	domain.CodeCaptureExceedsHold:    "Capture at most what is still held: the leg's amount minus captured and released.",
 	domain.CodeReversalExceedsPosted: "Reverse at most what is left: the leg's captured minus reversed.",

@@ -36,14 +36,14 @@ func TestManagerCannotEscapeItsOwnPolicy(t *testing.T) {
 		return err
 	}
 	put := func(a, target domain.Actor) error {
-		_, err := f.s.PutPolicy(f.ctx, a, target.Principal.ID, usd(func(r *domain.Rule) { r.MaxTransfer = amt(100) }))
+		_, err := f.s.PutPolicy(f.ctx, a, target.Principal.ID, usd(func(r *domain.Rule) { r.MaxTransfer = amt(100) }), nil)
 		return err
 	}
 	f.code(key(m, free), domain.CodeForbidden)
 	f.code(create(m, ""), domain.CodeForbidden)
 	f.code(create(m, free.Principal.ID), domain.CodeForbidden)
 	f.code(put(m, free), domain.CodeForbidden)
-	f.code(f.s.DeletePolicy(f.ctx, m, free.Principal.ID), domain.CodeForbidden)
+	f.code(f.s.DeletePolicy(f.ctx, m, free.Principal.ID, nil), domain.CodeForbidden)
 	f.must(create(m, child.Principal.ID))
 	f.must(key(m, child))
 	f.must(put(m, child))
@@ -298,7 +298,7 @@ func TestRefusedCallersStallNobody(t *testing.T) {
 		"freeze":     func() error { _, err := f.s.FreezePrincipal(f.ctx, m, id, ""); return err },
 		"unfreeze":   func() error { _, err := f.s.UnfreezePrincipal(f.ctx, m, id); return err },
 		"revoke":     func() error { _, err := f.s.RevokePrincipal(f.ctx, m, id); return err },
-		"put policy": func() error { _, err := f.s.PutPolicy(f.ctx, m, id, usd(nil)); return err },
+		"put policy": func() error { _, err := f.s.PutPolicy(f.ctx, m, id, usd(nil), nil); return err },
 		"revoke key": func() error { _, err := f.s.RevokeKey(f.ctx, m, k.ID); return err },
 	} {
 		done := make(chan error, 1)
@@ -349,13 +349,13 @@ func TestPolicyChangeWaitsForAdmittedTransfers(t *testing.T) {
 	f.policy(root, usd(nil))
 	admit := func(tx pgx.Tx) error { _, err := f.s.Admit(f.ctx, tx, f.request(child, 50)); return err }
 	f.must(f.waits("put policy", admit, func() error {
-		_, err := f.s.PutPolicy(f.ctx, f.op, root.Principal.ID, usd(func(r *domain.Rule) { r.MaxTransfer = amt(10) }))
+		_, err := f.s.PutPolicy(f.ctx, f.op, root.Principal.ID, usd(func(r *domain.Rule) { r.MaxTransfer = amt(10) }), nil)
 		return err
 	}))
 	_, err := f.spend(child, 50)
 	f.code(err, domain.CodePolicyMaxTransfer)
 	f.policy(root, usd(nil))
-	f.must(f.waits("delete policy", admit, func() error { return f.s.DeletePolicy(f.ctx, f.op, root.Principal.ID) }))
+	f.must(f.waits("delete policy", admit, func() error { return f.s.DeletePolicy(f.ctx, f.op, root.Principal.ID, nil) }))
 	_, err = f.spend(child, 50)
 	f.code(err, domain.CodePolicyDenied)
 }
@@ -739,7 +739,7 @@ func TestOnlyAnOperatorRevokesOrLimitsPeople(t *testing.T) {
 	owner := person("owner", domain.ScopeAgentsManage)
 	plain := person("plain")
 	service := f.actor(domain.PrincipalService, nil, domain.ScopeAgentsManage)
-	_, err := f.s.PutPolicy(f.ctx, f.op, plain.Principal.ID, usd(nil))
+	_, err := f.s.PutPolicy(f.ctx, f.op, plain.Principal.ID, usd(nil), nil)
 	f.must(err)
 	for name, c := range map[string]struct{ caller, target domain.Actor }{
 		"another manager":     {person("admin", domain.ScopeAgentsManage), owner},
@@ -750,8 +750,8 @@ func TestOnlyAnOperatorRevokesOrLimitsPeople(t *testing.T) {
 	} {
 		id := c.target.Principal.ID
 		_, revoke := f.s.RevokePrincipal(f.ctx, c.caller, id)
-		_, put := f.s.PutPolicy(f.ctx, c.caller, id, domain.PolicyDocument{DenyAll: true})
-		for action, err := range map[string]error{"revoke": revoke, "put": put, "delete": f.s.DeletePolicy(f.ctx, c.caller, id)} {
+		_, put := f.s.PutPolicy(f.ctx, c.caller, id, domain.PolicyDocument{DenyAll: true}, nil)
+		for action, err := range map[string]error{"revoke": revoke, "put": put, "delete": f.s.DeletePolicy(f.ctx, c.caller, id, nil)} {
 			if !domain.IsCode(err, domain.CodeForbidden) || !strings.Contains(err.Error(), "whoever runs LedgerForge") {
 				t.Errorf("%s by %s: %v", action, name, err)
 			}
@@ -779,9 +779,9 @@ func TestOnlyAnOperatorRevokesOrLimitsPeople(t *testing.T) {
 	_, err = f.s.RevokePrincipal(f.ctx, service, f.actor(domain.PrincipalHuman, nil).Principal.ID)
 	f.must(err)
 
-	_, err = f.s.PutPolicy(f.ctx, f.op, owner.Principal.ID, usd(nil))
+	_, err = f.s.PutPolicy(f.ctx, f.op, owner.Principal.ID, usd(nil), nil)
 	f.must(err)
-	f.must(f.s.DeletePolicy(f.ctx, f.op, owner.Principal.ID))
+	f.must(f.s.DeletePolicy(f.ctx, f.op, owner.Principal.ID, nil))
 	for _, id := range []string{owner.Principal.ID, team.Principal.ID} {
 		_, err = f.s.RevokePrincipal(f.ctx, f.op, id)
 		f.must(err)
@@ -840,4 +840,56 @@ func TestActAsScopesBelongToOneRequest(t *testing.T) {
 	f.must(err)
 	_, err = f.s.HaltWorkspace(f.ctx, f.actor(domain.PrincipalService, nil, domain.ScopeAgentsManage), "")
 	f.code(err, domain.CodeInvalidState)
+}
+
+func TestExpectedPolicyVersion(t *testing.T) {
+	f := setup(t)
+	a := f.agent(nil)
+	id := a.Principal.ID
+	put := func(doc domain.PolicyDocument, expected int64) error {
+		_, err := f.s.PutPolicy(f.ctx, f.op, id, doc, &expected)
+		return err
+	}
+	conflict := func(err error, current int64) {
+		t.Helper()
+		if e := f.code(err, domain.CodeVersionConflict); e.Status != 409 || e.Details["current_version"] != current {
+			t.Errorf("got %d %v, want current_version %d", e.Status, e.Details, current)
+		}
+	}
+	events := func() int64 { return f.count(`SELECT count(*) FROM lf.events WHERE subject_type = 'policy'`) }
+
+	conflict(put(usd(nil), 1), 0)
+	conflict(f.s.DeletePolicy(f.ctx, f.op, id, new(int64(1))), 0)
+	f.code(put(usd(nil), -1), domain.CodeInvalidRequest)
+
+	// Of several saves made while looking at the same version, one wins. First none exists.
+	for expected := range int64(3) {
+		errs := make(chan error, 8)
+		for range cap(errs) {
+			go func() { errs <- put(usd(nil), expected) }()
+		}
+		won := 0
+		for range cap(errs) {
+			if err := <-errs; err == nil {
+				won++
+			} else {
+				conflict(err, expected+1)
+			}
+		}
+		if won != 1 || events() != expected+1 {
+			t.Errorf("version %d: %d saves succeeded, %d events", expected, won, events())
+		}
+	}
+
+	f.policy(a, domain.PolicyDocument{DenyAll: true}) // an emergency stop, without the field
+	conflict(put(usd(nil), 3), 4)
+	conflict(f.s.DeletePolicy(f.ctx, f.op, id, new(int64(3))), 4)
+	p, err := f.s.GetPolicy(f.ctx, f.op, id)
+	f.must(err)
+	if !p.Document.DenyAll || p.Version != 4 || events() != 4 {
+		t.Errorf("a refused change left %+v and %d events", p, events())
+	}
+	f.must(f.s.DeletePolicy(f.ctx, f.op, id, new(int64(4))))
+	f.code(f.s.DeletePolicy(f.ctx, f.op, id, new(int64(0))), domain.CodeNotFound)
+	f.must(put(usd(nil), 0))
 }

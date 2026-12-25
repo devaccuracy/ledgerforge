@@ -375,19 +375,27 @@ func (s *server) getPolicy(c *call) error {
 }
 
 func (s *server) putPolicy(c *call) error {
-	var in domain.PolicyDocument
+	var in domain.PutPolicy
 	if err := c.body(&in); err != nil {
 		return err
 	}
-	out, err := s.Agents.PutPolicy(c.ctx, c.actor, c.id(), in)
+	out, err := s.Agents.PutPolicy(c.ctx, c.actor, c.id(), in.PolicyDocument, in.ExpectedVersion)
 	return send(c, http.StatusOK, out, err)
 }
 
 func (s *server) deletePolicy(c *call) error {
-	if err := c.noBody(); err != nil {
+	q, err := parseQuery(c.r.URL.RawQuery)
+	if err != nil {
 		return err
 	}
-	if err := s.Agents.DeletePolicy(c.ctx, c.actor, c.id()); err != nil {
+	expected := q.version("expected_version")
+	if err := q.done(); err != nil {
+		return err
+	}
+	if err := c.readOptional(&struct{}{}); err != nil {
+		return err
+	}
+	if err := s.Agents.DeletePolicy(c.ctx, c.actor, c.id(), expected); err != nil {
 		return err
 	}
 	c.w.WriteHeader(http.StatusNoContent)

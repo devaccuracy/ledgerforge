@@ -328,10 +328,12 @@ class Keys {
 class Policies {
   constructor(private readonly http: Http) {}
   get(agentId: string): Promise<t.Policy> { return this.http.get(`/v2/agents/${id(agentId)}/policy`, undefined, "principal_id"); }
-  async put(agentId: string, document: t.PolicyDocument): Promise<t.Policy> {
+  async put(agentId: string, document: t.PutPolicy): Promise<t.Policy> {
     return (await this.http.send<t.Policy>("PUT", `/v2/agents/${id(agentId)}/policy`, { body: document, want: "principal_id" })).data;
   }
-  async delete(agentId: string): Promise<void> { await this.http.send("DELETE", `/v2/agents/${id(agentId)}/policy`, { want: null }); }
+  async delete(agentId: string, version: t.PolicyVersion = {}): Promise<void> {
+    await this.http.send("DELETE", `/v2/agents/${id(agentId)}/policy`, { query: { expected_version: version.expected_version }, want: null });
+  }
   /** What the agent may really do after its ancestors' policies, with remaining budgets. */
   effective(agentId: string): Promise<t.EffectivePolicy> { return this.http.get(`/v2/agents/${id(agentId)}/effective-policy`, undefined, "principal_id"); }
 }

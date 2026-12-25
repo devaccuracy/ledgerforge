@@ -107,7 +107,7 @@ func (f *fixture) actor(kind domain.PrincipalKind, parent *domain.Actor, scopes 
 
 func (f *fixture) policy(a domain.Actor, doc domain.PolicyDocument) {
 	f.Helper()
-	_, err := f.s.PutPolicy(f.ctx, f.op, a.Principal.ID, doc)
+	_, err := f.s.PutPolicy(f.ctx, f.op, a.Principal.ID, doc, nil)
 	f.must(err)
 }
 
@@ -716,7 +716,7 @@ func TestApprovalIsRecheckedWhenDecided(t *testing.T) {
 	pending()
 	f.policy(agent, domain.PolicyDocument{Rules: []domain.Rule{{Asset: "EUR"}}})
 	f.code(approve(human), domain.CodePolicyAssetNotAllowed)
-	f.must(f.s.DeletePolicy(f.ctx, f.op, agent.Principal.ID))
+	f.must(f.s.DeletePolicy(f.ctx, f.op, agent.Principal.ID, nil))
 	f.code(approve(human), domain.CodePolicyDenied)
 	f.policy(agent, loose)
 
@@ -1009,7 +1009,7 @@ func TestPutPolicyValidatesAndExplains(t *testing.T) {
 	root := f.actor(domain.PrincipalService, nil, domain.ScopeAgentsDelegate, domain.ScopeAgentsManage)
 	child := f.agent(&root)
 	put := func(a, target domain.Actor, doc domain.PolicyDocument) error {
-		_, err := f.s.PutPolicy(f.ctx, a, target.Principal.ID, doc)
+		_, err := f.s.PutPolicy(f.ctx, a, target.Principal.ID, doc, nil)
 		return err
 	}
 	for name, doc := range map[string]domain.PolicyDocument{
@@ -1039,7 +1039,7 @@ func TestPutPolicyValidatesAndExplains(t *testing.T) {
 		t.Errorf("policy %+v", p)
 	}
 	f.code(put(root, root, usd(nil)), domain.CodeForbidden) // agents:manage does not lift one's own limits
-	f.code(f.s.DeletePolicy(f.ctx, root, root.Principal.ID), domain.CodeForbidden)
+	f.code(f.s.DeletePolicy(f.ctx, root, root.Principal.ID, nil), domain.CodeForbidden)
 	f.code(put(root, child, usd(func(r *domain.Rule) { r.DailyLimit = amt(101) })), domain.CodePolicyExceedsParent)
 	f.must(put(root, child, with(usd(func(r *domain.Rule) { r.DailyLimit = amt(80); r.MaxTransfersPerHour = num(9) }), func(p *domain.PolicyDocument) { p.SourceAccounts = []string{f.src} })))
 
@@ -1071,8 +1071,8 @@ func TestPutPolicyValidatesAndExplains(t *testing.T) {
 	if bare.Unrestricted || !bare.Document.DenyAll || !service.Unrestricted || service.Document.DenyAll {
 		t.Errorf("defaults: agent %+v, service %+v", bare, service)
 	}
-	f.must(f.s.DeletePolicy(f.ctx, f.op, child.Principal.ID))
-	f.code(f.s.DeletePolicy(f.ctx, f.op, child.Principal.ID), domain.CodeNotFound)
+	f.must(f.s.DeletePolicy(f.ctx, f.op, child.Principal.ID, nil))
+	f.code(f.s.DeletePolicy(f.ctx, f.op, child.Principal.ID, nil), domain.CodeNotFound)
 }
 
 func TestReadsAreLimitedToTheSubtree(t *testing.T) {
@@ -1148,8 +1148,8 @@ func TestTenantIsolation(t *testing.T) {
 		"key":      func() error { _, err := f.s.CreateKey(f.ctx, stranger, id, domain.CreateKey{Name: "x"}); return err },
 		"keys":     func() error { _, err := f.s.ListKeys(f.ctx, stranger, id); return err },
 		"unkey":    func() error { _, err := f.s.RevokeKey(f.ctx, stranger, k.ID); return err },
-		"policy":   func() error { _, err := f.s.PutPolicy(f.ctx, stranger, id, usd(nil)); return err },
-		"delete":   func() error { return f.s.DeletePolicy(f.ctx, stranger, id) },
+		"policy":   func() error { _, err := f.s.PutPolicy(f.ctx, stranger, id, usd(nil), nil); return err },
+		"delete":   func() error { return f.s.DeletePolicy(f.ctx, stranger, id, nil) },
 		"view":     func() error { _, err := f.s.EffectivePolicy(f.ctx, stranger, id); return err },
 		"approval": func() error { _, err := f.s.GetApproval(f.ctx, stranger, tr.ApprovalID); return err },
 		"approve": func() error {

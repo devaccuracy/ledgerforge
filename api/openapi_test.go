@@ -134,7 +134,7 @@ func checkRefs(t *testing.T, doc object, v any) {
 }
 
 func jsonFields(typ reflect.Type) (all, always []string) {
-	for f := range typ.Fields() {
+	for f := range slices.Values(reflect.VisibleFields(typ)) {
 		name, opts, _ := strings.Cut(f.Tag.Get("json"), ",")
 		if name == "-" || name == "" {
 			continue
@@ -153,7 +153,7 @@ func TestSchemasMatchGoTypes(t *testing.T) {
 		domain.Transfer{}, domain.Principal{}, domain.APIKey{}, domain.Policy{}, domain.BudgetWindow{}, domain.EffectivePolicy{}, domain.PolicyOutcome{},
 		domain.Admission{}, domain.Approval{}, domain.AccountEffect{}, domain.Preview{}, domain.Event{}, domain.Checkpoint{}, domain.Receipt{}, domain.AuditStatus{},
 		domain.Finding{}, domain.AuditReport{}, domain.WebhookEndpoint{}, domain.WebhookDelivery{}, domain.Usage{}}
-	requests := []any{domain.Intent{}, domain.Rule{}, domain.PolicyDocument{}, domain.CreateLedger{}, domain.CreateAccount{}, domain.UpdateAccount{}, domain.LegInput{},
+	requests := []any{domain.Intent{}, domain.Rule{}, domain.PolicyDocument{}, domain.PutPolicy{}, domain.CreateLedger{}, domain.CreateAccount{}, domain.UpdateAccount{}, domain.LegInput{},
 		domain.CreateTransfer{}, domain.LegAmount{}, domain.CaptureTransfer{}, domain.ReverseTransfer{}, domain.CreatePrincipal{}, domain.CreateKey{}, domain.CreateWebhook{}}
 	check := func(v any, response bool) {
 		typ := reflect.TypeOf(v)
@@ -295,7 +295,7 @@ func TestExamples(t *testing.T) {
 
 	for name, dst := range map[string]any{"CreateLedger": &domain.CreateLedger{}, "CreateAccount": &domain.CreateAccount{}, "UpdateAccount": &domain.UpdateAccount{},
 		"CreateTransfer": &domain.CreateTransfer{}, "CaptureTransfer": &domain.CaptureTransfer{}, "ReverseTransfer": &domain.ReverseTransfer{},
-		"CreatePrincipal": &domain.CreatePrincipal{}, "CreateKey": &domain.CreateKey{}, "CreateWebhook": &domain.CreateWebhook{}, "PolicyDocument": &domain.PolicyDocument{}} {
+		"CreatePrincipal": &domain.CreatePrincipal{}, "CreateKey": &domain.CreateKey{}, "CreateWebhook": &domain.CreateWebhook{}, "PolicyDocument": &domain.PolicyDocument{}, "PutPolicy": &domain.PutPolicy{}} {
 		examples, _ := at(doc, "components", "schemas", name, "examples").([]any)
 		if len(examples) == 0 {
 			t.Errorf("%s has no example", name)

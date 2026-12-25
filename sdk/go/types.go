@@ -308,6 +308,14 @@ type PolicyDocument struct {
 	RequireIntent       bool     `json:"require_intent,omitempty"`
 }
 
+// PutPolicy is a policy to save.
+type PutPolicy struct {
+	PolicyDocument
+	// ExpectedVersion is the version the change is based on, 0 if no policy exists. If another
+	// one is in force, the change is refused with version_conflict.
+	ExpectedVersion *int64 `json:"expected_version,omitempty"`
+}
+
 type Policy struct {
 	PrincipalID string         `json:"principal_id"`
 	Version     int64          `json:"version"`

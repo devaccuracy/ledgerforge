@@ -67,6 +67,19 @@ func (q *query) requiredTime(name string) time.Time {
 	return *t
 }
 
+func (q *query) version(name string) *int64 {
+	s := q.str(name)
+	if s == "" {
+		return nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 {
+		q.fail(name, "must be an integer, 0 or more")
+		return nil
+	}
+	return &n
+}
+
 func enum[T ~string](q *query, name string, allowed ...T) T {
 	v := T(q.str(name))
 	if v != "" && !slices.Contains(allowed, v) {

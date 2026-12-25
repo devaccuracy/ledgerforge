@@ -325,15 +325,15 @@ func (f *Fake) GetPolicy(_ context.Context, a domain.Actor, principalID string) 
 	return result[domain.Policy](f, "GetPolicy"), nil
 }
 
-func (f *Fake) PutPolicy(_ context.Context, a domain.Actor, principalID string, doc domain.PolicyDocument) (domain.Policy, error) {
-	if err := f.enter("PutPolicy", a, domain.ScopeAgentsManage, principalID, doc); err != nil {
+func (f *Fake) PutPolicy(_ context.Context, a domain.Actor, principalID string, doc domain.PolicyDocument, expectedVersion *int64) (domain.Policy, error) {
+	if err := f.enter("PutPolicy", a, domain.ScopeAgentsManage, principalID, doc, expectedVersion); err != nil {
 		return domain.Policy{}, err
 	}
 	return result[domain.Policy](f, "PutPolicy"), nil
 }
 
-func (f *Fake) DeletePolicy(_ context.Context, a domain.Actor, principalID string) error {
-	return f.enter("DeletePolicy", a, domain.ScopeAgentsManage, principalID)
+func (f *Fake) DeletePolicy(_ context.Context, a domain.Actor, principalID string, expectedVersion *int64) error {
+	return f.enter("DeletePolicy", a, domain.ScopeAgentsManage, principalID, expectedVersion)
 }
 
 func (f *Fake) EffectivePolicy(_ context.Context, a domain.Actor, principalID string) (domain.EffectivePolicy, error) {

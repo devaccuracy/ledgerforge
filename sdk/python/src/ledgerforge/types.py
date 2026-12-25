@@ -275,6 +275,11 @@ class PolicyDocument(TypedDict):
     require_intent: NotRequired[bool]
 
 
+class PutPolicy(PolicyDocument):
+    # The version the change is based on; 0 if no policy exists. Otherwise it is refused with version_conflict.
+    expected_version: NotRequired[int]
+
+
 class Policy(TypedDict):
     principal_id: str
     version: int

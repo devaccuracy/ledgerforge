@@ -196,8 +196,10 @@ type AgentService interface {
 	RevokeKey(ctx context.Context, a Actor, keyID string) (APIKey, error)
 
 	GetPolicy(ctx context.Context, a Actor, principalID string) (Policy, error)
-	PutPolicy(ctx context.Context, a Actor, principalID string, doc PolicyDocument) (Policy, error)
-	DeletePolicy(ctx context.Context, a Actor, principalID string) error
+	// PutPolicy and DeletePolicy give version_conflict if expectedVersion is set and is not the
+	// version in force. 0 stands for no policy.
+	PutPolicy(ctx context.Context, a Actor, principalID string, doc PolicyDocument, expectedVersion *int64) (Policy, error)
+	DeletePolicy(ctx context.Context, a Actor, principalID string, expectedVersion *int64) error
 	EffectivePolicy(ctx context.Context, a Actor, principalID string) (EffectivePolicy, error)
 	ListAdmissions(ctx context.Context, a Actor, f AdmissionFilter) (Page[Admission], error)
 

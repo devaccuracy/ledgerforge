@@ -59,6 +59,7 @@ test("every method calls its endpoint", async () => {
     [() => lf.keys.revoke("k1"), "DELETE /v2/keys/k1"],
     [() => lf.policies.get("p1"), "GET /v2/agents/p1/policy"],
     [() => lf.policies.put("p1", { rules: [] }), "PUT /v2/agents/p1/policy", { rules: [] }],
+    [() => lf.policies.put("p1", { rules: [], expected_version: 0 }), "PUT /v2/agents/p1/policy", { rules: [], expected_version: 0 }],
     [() => lf.policies.effective("p1"), "GET /v2/agents/p1/effective-policy"],
     [() => lf.approvals.get("x1"), "GET /v2/approvals/x1"],
     [() => lf.approvals.list({ status: "pending" }), "GET /v2/approvals?status=pending"],
@@ -77,6 +78,9 @@ test("every method calls its endpoint", async () => {
   }
   reply(204);
   assert.equal(await lf.policies.delete("p1"), undefined);
+  reply(204);
+  await lf.policies.delete("p1", { expected_version: 0 });
+  assert.equal(requests.at(-1).url, "/v2/agents/p1/policy?expected_version=0");
 });
 
 test("errors carry code and details", async () => {

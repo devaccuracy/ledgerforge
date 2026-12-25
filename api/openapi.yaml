@@ -1832,7 +1832,8 @@ paths:
         - Policies
       summary: Set a policy
       description: 'A child policy may only narrow what its ancestors allow, else `policy_exceeds_parent`. Scope:
-        `agents:manage`, or your own descendants.'
+        `agents:manage`, or your own descendants. With `expected_version`, gives `version_conflict` and `current_version` in
+        the details if another version is in force.'
       parameters:
         - name: id
           in: path
@@ -1844,7 +1845,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/PolicyDocument'
+              $ref: '#/components/schemas/PutPolicy'
       responses:
         '200':
           description: Success
@@ -1887,6 +1888,13 @@ paths:
           required: true
           schema:
             type: string
+        - name: expected_version
+          in: query
+          description: Refuse with `version_conflict` unless this version is in force. 0 means that no policy exists.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
       responses:
         '204':
           description: Done
@@ -1898,6 +1906,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -3056,6 +3066,7 @@ components:
         - asset_mismatch
         - account_not_open
         - reference_conflict
+        - version_conflict
         - invalid_state
         - capture_exceeds_hold
         - reversal_exceeds_posted
@@ -3657,6 +3668,54 @@ components:
           type: integer
           description: Default 86400, at most 30 days.
       additionalProperties: false
+    PutPolicy:
+      type: object
+      description: A policy to save, and optionally the version it is based on. A leg passes if its account or its ledger is listed; empty lists do not restrict.
+      required:
+        - rules
+      properties:
+        deny_all:
+          type: boolean
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/Rule'
+          description: An asset without a rule is denied.
+        source_accounts:
+          type: array
+          items:
+            type: string
+        destination_accounts:
+          type: array
+          items:
+            type: string
+        source_ledgers:
+          type: array
+          items:
+            type: string
+        destination_ledgers:
+          type: array
+          items:
+            type: string
+        require_intent:
+          type: boolean
+          description: Refuse transfers that state no rationale.
+        expected_version:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Refuse with `version_conflict` unless this version is in force. 0 means that no policy exists.
+      additionalProperties: false
+      examples:
+        - rules:
+            - asset: USD
+              max_transfer: '50000'
+              daily_limit: '200000'
+              approval_above: '10000'
+          destination_ledgers:
+            - led_01jz3v8k2m0000000000000001
+          require_intent: true
+          expected_version: 3
     PolicyDocument:
       type: object
       description: An allowlist. A leg passes if its account or its ledger is listed; empty lists do not restrict.

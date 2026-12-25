@@ -103,6 +103,7 @@ class ClientTest(unittest.TestCase):
             (lambda: lf.keys.revoke("k1"), "DELETE /v2/keys/k1", None),
             (lambda: lf.policies.get("p1"), "GET /v2/agents/p1/policy", None),
             (lambda: lf.policies.put("p1", {"rules": []}), "PUT /v2/agents/p1/policy", {"rules": []}),
+            (lambda: lf.policies.put("p1", {"rules": [], "expected_version": 0}), "PUT /v2/agents/p1/policy", {"rules": [], "expected_version": 0}),
             (lambda: lf.policies.effective("p1"), "GET /v2/agents/p1/effective-policy", None),
             (lambda: lf.approvals.get("x1"), "GET /v2/approvals/x1", None),
             (lambda: lf.approvals.list(status="pending"), "GET /v2/approvals?status=pending", None),
@@ -117,6 +118,10 @@ class ClientTest(unittest.TestCase):
                 self.assertEqual(Stub.requests, [(want, body, "Bearer lfk_x")])
         Stub.replies = [(204, None, {})]
         self.assertIsNone(lf.policies.delete("p1"))
+        self.assertEqual(Stub.requests[-1][0], "DELETE /v2/agents/p1/policy")
+        Stub.replies = [(204, None, {})]
+        lf.policies.delete("p1", expected_version=0)
+        self.assertEqual(Stub.requests[-1][0], "DELETE /v2/agents/p1/policy?expected_version=0")
 
     def test_errors_carry_code_and_details(self):
         Stub.replies = [refusal(403, "policy_daily_limit_exceeded", remaining="300")]
