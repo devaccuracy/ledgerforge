@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -23,6 +24,9 @@ type Service struct {
 
 	db       *store.DB
 	admitter domain.Admitter
+
+	dueMu              sync.Mutex // guards the queues of RunDue
+	expired, scheduled dueQueue
 }
 
 var (
@@ -31,7 +35,8 @@ var (
 )
 
 func New(db *store.DB, admitter domain.Admitter) *Service {
-	return &Service{Logger: slog.Default(), db: db, admitter: admitter}
+	return &Service{Logger: slog.Default(), db: db, admitter: admitter,
+		expired: dueQueue{find: findExpired}, scheduled: dueQueue{find: findScheduled}}
 }
 
 func (s *Service) write(ctx context.Context, workspaceID string, fn func(pgx.Tx) error) error {
