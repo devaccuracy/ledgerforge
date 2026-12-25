@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,28 +25,9 @@ const maxDepth = 32
 // against dst's type: known names, no duplicates, amounts and times as strings. Errors are
 // *domain.Error with the path of the field.
 func Decode(data []byte, dst any) error {
-	if len(bytes.TrimSpace(data)) == 0 {
-		return domain.Invalid("a JSON object is required")
-	}
-	if !utf8.Valid(data) {
-		return domain.Invalid("the input is not valid UTF-8")
-	}
-	c := checker{dec: json.NewDecoder(bytes.NewReader(data))}
-	c.dec.UseNumber()
-	tok, err := c.next("")
-	if err != nil {
+	if err := check(data, reflect.TypeOf(dst).Elem()); err != nil {
 		return err
 	}
-	if tok != json.Delim('{') {
-		return domain.Invalid("the input must be a JSON object")
-	}
-	if err := c.object(reflect.TypeOf(dst).Elem(), "", 1); err != nil {
-		return err
-	}
-	if _, err := c.dec.Token(); err != io.EOF {
-		return domain.Invalid("the input has data after the JSON object")
-	}
-
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber() // large integers in metadata keep their exact value
 	if err := dec.Decode(dst); err != nil {
@@ -58,6 +40,35 @@ func Decode(data []byte, dst any) error {
 	return nil
 }
 
+// Check reports whether data is exactly one JSON object without duplicate keys at any depth.
+// Any names are allowed.
+func Check(data []byte) error { return check(data, nil) }
+
+func check(data []byte, t reflect.Type) error {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return domain.Invalid("a JSON object is required")
+	}
+	if !utf8.Valid(data) {
+		return domain.Invalid("the input is not valid UTF-8")
+	}
+	c := checker{dec: json.NewDecoder(bytes.NewReader(data))}
+	c.dec.UseNumber()
+	tok, err := c.next(nil)
+	if err != nil {
+		return err
+	}
+	if tok != json.Delim('{') {
+		return domain.Invalid("the input must be a JSON object")
+	}
+	if err := c.object(t, nil, 1); err != nil {
+		return err
+	}
+	if _, err := c.dec.Token(); err != io.EOF {
+		return domain.Invalid("the input has data after the JSON object")
+	}
+	return nil
+}
+
 var (
 	amountType = reflect.TypeFor[domain.Amount]()
 	timeType   = reflect.TypeFor[time.Time]()
@@ -65,15 +76,58 @@ var (
 
 type checker struct{ dec *json.Decoder }
 
-func fieldError(path, format string, args ...any) error {
-	msg := fmt.Sprintf(format, args...)
-	if path == "" {
-		return domain.Invalid("%s", msg)
-	}
-	return domain.Invalid("%s: %s", path, msg).With("field", path)
+// path is where the checker is in the document. It is a list of parents and becomes text only
+// for an error, because building the text of every element would let one long key above a long
+// array cost quadratic time.
+type path struct {
+	parent *path
+	name   string // of an object member
+	index  int    // of an array element, when name is not used
+	array  bool
 }
 
-func (c checker) next(path string) (json.Token, error) {
+const maxName = 64 // characters of one key shown in an error
+
+func (p *path) String() string {
+	var steps []*path
+	for ; p != nil; p = p.parent {
+		steps = append(steps, p)
+	}
+	var b strings.Builder
+	for i, step := range slices.Backward(steps) {
+		if step.array {
+			fmt.Fprintf(&b, "[%d]", step.index)
+			continue
+		}
+		if i < len(steps)-1 {
+			b.WriteByte('.')
+		}
+		b.WriteString(shorten(step.name))
+	}
+	return b.String()
+}
+
+func shorten(name string) string {
+	n := 0
+	for i := range name {
+		if n == maxName {
+			return name[:i] + "…"
+		}
+		n++
+	}
+	return name
+}
+
+func fieldError(at *path, format string, args ...any) error {
+	msg := fmt.Sprintf(format, args...)
+	if at == nil {
+		return domain.Invalid("%s", msg)
+	}
+	field := at.String()
+	return domain.Invalid("%s: %s", field, msg).With("field", field)
+}
+
+func (c checker) next(at *path) (json.Token, error) {
 	tok, err := c.dec.Token()
 	if err != nil {
 		return nil, domain.Invalid("the input is not valid JSON")
@@ -82,19 +136,19 @@ func (c checker) next(path string) (json.Token, error) {
 	case string:
 		// PostgreSQL text cannot hold NUL.
 		if strings.ContainsRune(v, 0) {
-			return nil, fieldError(path, "text must not contain the NUL character")
+			return nil, fieldError(at, "text must not contain the NUL character")
 		}
 	case json.Number:
 		if _, err := strconv.ParseFloat(v.String(), 64); err != nil || len(v) > 100 {
-			return nil, fieldError(path, "the number is out of range")
+			return nil, fieldError(at, "the number is out of range")
 		}
 	}
 	return tok, nil
 }
 
 // value checks one value against t. t is nil where any JSON is allowed.
-func (c checker) value(t reflect.Type, path string, depth int) error {
-	tok, err := c.next(path)
+func (c checker) value(t reflect.Type, at *path, depth int) error {
+	tok, err := c.next(at)
 	if err != nil {
 		return err
 	}
@@ -108,19 +162,19 @@ func (c checker) value(t reflect.Type, path string, depth int) error {
 	case amountType:
 		s, ok := tok.(string)
 		if !ok {
-			return fieldError(path, `amounts must be strings of minor units, for example "1250"`)
+			return fieldError(at, `amounts must be strings of minor units, for example "1250"`)
 		}
 		if _, err := domain.ParseAmount(s); err != nil {
-			return fieldError(path, "%v", err)
+			return fieldError(at, "%v", err)
 		}
 		return nil
 	case timeType:
 		s, ok := tok.(string)
 		if !ok {
-			return fieldError(path, "times must be RFC 3339 strings")
+			return fieldError(at, "times must be RFC 3339 strings")
 		}
 		if _, err := time.Parse(time.RFC3339, s); err != nil {
-			return fieldError(path, "times must be RFC 3339, for example 2026-01-31T09:00:00Z")
+			return fieldError(at, "times must be RFC 3339, for example 2026-01-31T09:00:00Z")
 		}
 		return nil
 	}
@@ -129,29 +183,29 @@ func (c checker) value(t reflect.Type, path string, depth int) error {
 		return nil // the decoder reports a scalar of the wrong type
 	}
 	if depth >= maxDepth {
-		return fieldError(path, "JSON is nested more than %d levels deep", maxDepth)
+		return fieldError(at, "JSON is nested more than %d levels deep", maxDepth)
 	}
 	if delim == '{' {
-		return c.object(t, path, depth+1)
+		return c.object(t, at, depth+1)
 	}
 	var elem reflect.Type
 	if t != nil && t.Kind() == reflect.Slice {
 		elem = t.Elem()
 	}
 	for i := 0; c.dec.More(); i++ {
-		if err := c.value(elem, fmt.Sprintf("%s[%d]", path, i), depth+1); err != nil {
+		if err := c.value(elem, &path{parent: at, index: i, array: true}, depth+1); err != nil {
 			return err
 		}
 	}
-	_, err = c.next(path)
+	_, err = c.next(at)
 	return err
 }
 
 // object checks members up to and including the closing brace.
-func (c checker) object(t reflect.Type, path string, depth int) error {
+func (c checker) object(t reflect.Type, at *path, depth int) error {
 	seen := map[string]bool{}
 	for c.dec.More() {
-		tok, err := c.next(path)
+		tok, err := c.next(at)
 		if err != nil {
 			return err
 		}
@@ -159,10 +213,7 @@ func (c checker) object(t reflect.Type, path string, depth int) error {
 		if !ok {
 			return domain.Invalid("the input is not valid JSON")
 		}
-		child := name
-		if path != "" {
-			child = path + "." + name
-		}
+		child := &path{parent: at, name: name}
 		if seen[name] {
 			return fieldError(child, "the field appears more than once")
 		}
@@ -177,7 +228,7 @@ func (c checker) object(t reflect.Type, path string, depth int) error {
 			return err
 		}
 	}
-	_, err := c.next(path)
+	_, err := c.next(at)
 	return err
 }
 
