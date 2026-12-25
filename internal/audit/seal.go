@@ -51,8 +51,11 @@ func (s *Service) Seal(ctx context.Context, batch int) (int, error) {
 		if err != nil {
 			return total, errors.Join(append(failures, err)...)
 		}
-		queue = append(queue, unsigned...)
-		unsigned = nil
+		// A few at a time: switching signing on concerns every workspace at once, and new events
+		// must not wait for all of them.
+		n := min(len(unsigned), unsignedPerRound)
+		queue, unsigned = append(queue, unsigned[:n]...), unsigned[n:]
+		more = len(unsigned) > 0
 		for _, ws := range queue {
 			if failed[ws] {
 				continue
@@ -104,6 +107,8 @@ func (s *Service) start(ctx context.Context) error {
 
 // refreshUnsigned is how often the workspaces without a signature are looked up again.
 const refreshUnsigned = time.Minute
+
+const unsignedPerRound = 50
 
 // awaitingSignature returns the workspaces whose newest checkpoint is unsigned although this
 // server has a key. They stay on the list, even if nothing happens in them, until it is signed.
