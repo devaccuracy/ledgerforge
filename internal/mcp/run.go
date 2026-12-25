@@ -75,11 +75,12 @@ type whoamiOut struct {
 	Policy      *domain.EffectivePolicy `json:"effective_policy"`
 	Assets      []domain.Asset          `json:"assets,omitempty"`
 	CanPay      bool                    `json:"can_pay"`
+	Reason      string                  `json:"cannot_pay_reason,omitempty"`
 	Note        string                  `json:"note"`
 }
 
 func whoami(ctx context.Context, c *caller, _ struct{}) (any, error) {
-	out := whoamiOut{WorkspaceID: c.actor.WorkspaceID, Operator: c.actor.Operator, CanPay: c.actor.Can(domain.ScopeTransfersWrite),
+	out := whoamiOut{WorkspaceID: c.actor.WorkspaceID, Operator: c.actor.Operator,
 		Note: "effective_policy.budgets shows what is left in each window; budgets of agents above you count too. Amounts are minor units: divide by 10 to the power of the asset's scale to read them."}
 	if c.actor.Principal.ID != "" {
 		out.Principal = &c.actor.Principal
@@ -88,10 +89,13 @@ func whoami(ctx context.Context, c *caller, _ struct{}) (any, error) {
 			return nil, err
 		}
 		out.Policy = &policy
-		if policy.Frozen {
-			out.CanPay = false
-		}
 	}
+	workspace, err := c.Agents.GetWorkspace(ctx, c.actor)
+	if err != nil {
+		return nil, err
+	}
+	out.Reason = cannotPay(c.actor, workspace, out.Policy)
+	out.CanPay = out.Reason == ""
 	if c.actor.Can(domain.ScopeLedgerRead) {
 		assets, err := c.Ledger.ListAssets(ctx, c.actor)
 		if err != nil {
@@ -100,6 +104,31 @@ func whoami(ctx context.Context, c *caller, _ struct{}) (any, error) {
 		out.Assets = assets
 	}
 	return out, nil
+}
+
+// cannotPay says why no payment by a can succeed now, or returns "". Policy reasons come in the
+// order in which the policy itself is evaluated. Limits and balances depend on the payment.
+func cannotPay(a domain.Actor, w domain.Workspace, p *domain.EffectivePolicy) string {
+	because := func(code domain.Code, what string) string {
+		return string(code) + ": " + what + " " + advice(code)
+	}
+	switch {
+	case p == nil:
+		return "An operator cannot move money without acting for a person."
+	case !a.Can(domain.ScopeTransfersWrite):
+		return "Your credential lacks the scope " + domain.ScopeTransfersWrite + "."
+	case w.HaltedAt != nil:
+		return because(domain.CodePolicyWorkspaceHalted, "The workspace is halted.")
+	case p.Frozen:
+		return because(domain.CodePolicyFrozen, "Principal "+p.FrozenAt+" is frozen.")
+	case p.Unrestricted:
+		return ""
+	case p.Document.DenyAll:
+		return because(domain.CodePolicyDenied, "Your policy, or the lack of one, denies every payment.")
+	case len(p.Document.Rules) == 0:
+		return because(domain.CodePolicyAssetNotAllowed, "Your effective policy has no rule for any asset.")
+	}
+	return ""
 }
 
 type previewOut struct {
