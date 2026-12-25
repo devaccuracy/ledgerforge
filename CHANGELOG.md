@@ -2,7 +2,7 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
-## 2.0.0 (unreleased)
+## 2.0.0 (2026-12-25)
 
 A new engine with a new API and database schema. Version 1 databases are imported, not upgraded: see
 [Moving from v1](docs/migrating-from-v1.md).

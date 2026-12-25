@@ -2,6 +2,10 @@
 
 No dependencies. Go 1.24 or later.
 
+```sh
+go get github.com/devaccuracy/ledgerforge/sdk/go/v2
+```
+
 ```go
 lf, err := ledgerforge.New("http://localhost:8420", os.Getenv("LEDGERFORGE_KEY"))
 if err != nil {

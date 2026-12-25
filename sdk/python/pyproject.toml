@@ -7,8 +7,14 @@ name = "ledgerforge"
 version = "2.0.0"
 description = "Client for the LedgerForge v2 API"
 readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = []
+
+[project.urls]
+Homepage = "https://ledgerforge.io"
+Repository = "https://github.com/devaccuracy/ledgerforge"
+Changelog = "https://github.com/devaccuracy/ledgerforge/blob/main/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
 where = ["src"]

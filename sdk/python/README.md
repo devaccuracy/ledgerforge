@@ -1,6 +1,10 @@
 # LedgerForge for Python
 
-No dependencies. Python 3.11 or later.
+No dependencies. Python 3.11 or later. The package is not on PyPI yet, so install it from the repository:
+
+```sh
+pip install "ledgerforge @ git+https://github.com/devaccuracy/ledgerforge.git@v2.0.0#subdirectory=sdk/python"
+```
 
 ```python
 import os
