@@ -7,7 +7,9 @@
 // Every principal and workspace has a gate: a transaction-level advisory lock. Anything that
 // moves money (Admit, CheckSettle, DecideApproval) takes the gates of the workspace and of every
 // principal on the paths involved in SHARED mode, and only then reads their rows, also FOR SHARE.
-// Freeze, revoke, halt and policy changes take the one gate they change in EXCLUSIVE mode.
+// Freeze, revoke, halt and policy changes take the one gate they change in EXCLUSIVE mode. Like
+// everything else that changes authority, they also take the gates of the caller's own path in
+// SHARED mode, so that no action of a caller can outlive its revocation or freeze.
 //
 //   - A freeze therefore waits for transfers that already passed the gate, and they commit first.
 //     Every transfer that reaches the gate later reads the committed freeze. Once
@@ -18,9 +20,9 @@
 //   - FOR SHARE is kept because it also covers a writer that does not know about the gates.
 //
 // Gates sit between steps 2 and 3 of the lock order in internal/domain/ports.go: transfer,
-// approval, gates (workspace first, then principals by ID), policy_usage, accounts. A
-// transaction holding an exclusive gate never waits for a transfer, approval, usage or account
-// row, so it cannot close a cycle.
+// approval, gates (workspace first, then principals by ID), policy_usage, accounts. One
+// statement takes all gates of a transaction in that order. A transaction holding an exclusive
+// gate never waits for a transfer, approval, usage or account row, so it cannot close a cycle.
 package policy
 
 import (
@@ -142,18 +144,14 @@ const pathCTE = `WITH RECURSIVE path AS (
 
 const gateSeed = `7810758464529655` // keeps gates apart from other advisory locks
 
-// gateShared passes the gates of the workspace and of every principal on the given paths.
-func gateShared(ctx context.Context, q domain.Querier, ws string, principals []string) error {
+// passGates takes the gates of the workspace and of every principal on the given paths in
+// shared mode, except for the one named exclusive, if any. Taking all of them in one ordered
+// pass, whatever their mode, is what rules out deadlocks between gates.
+func passGates(ctx context.Context, q domain.Querier, ws, exclusive string, principals ...string) error {
 	_, err := q.Exec(ctx, pathCTE+`
-		SELECT pg_advisory_xact_lock_shared(hashtextextended(id, `+gateSeed+`))
-		FROM (SELECT 0 AS step, $1::text AS id UNION ALL SELECT 1, id FROM path ORDER BY step, id) gates`, ws, principals)
-	return err
-}
-
-// gateExclusive waits for everything that already passed the gate of one principal or
-// workspace, and holds back everything that has not.
-func gateExclusive(ctx context.Context, tx pgx.Tx, id string) error {
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, `+gateSeed+`))`, id)
+		SELECT CASE WHEN id = $3 THEN pg_advisory_xact_lock(hashtextextended(id, `+gateSeed+`))
+			ELSE pg_advisory_xact_lock_shared(hashtextextended(id, `+gateSeed+`)) END
+		FROM (SELECT 0 AS step, $1::text AS id UNION ALL SELECT 1, id FROM path ORDER BY step, id) gates`, ws, principals, exclusive)
 	return err
 }
 
@@ -181,7 +179,7 @@ func loadFamily(ctx context.Context, q domain.Querier, ws string, lock bool, pri
 	workspaceLock, rowLock := "", ""
 	if lock {
 		workspaceLock, rowLock = " FOR SHARE", " FOR SHARE OF w, p"
-		if err := gateShared(ctx, q, ws, append([]string{}, principals...)); err != nil {
+		if err := passGates(ctx, q, ws, "", append([]string{}, principals...)...); err != nil {
 			return f, err
 		}
 	}
@@ -271,37 +269,51 @@ func requireActive(a domain.Actor, path []node) error {
 }
 
 // loadManaged loads a target and the caller, and checks that the caller may manage the target.
-func loadManaged(ctx context.Context, q domain.Querier, a domain.Actor, target string) (fam family, path []node, err error) {
+// The returned actor holds only what the caller holds now.
+func loadManaged(ctx context.Context, q domain.Querier, a domain.Actor, target string) (now domain.Actor, caller, path []node, err error) {
 	if target == "" {
-		return fam, nil, domain.Invalid("a principal is required")
+		return a, nil, nil, domain.Invalid("a principal is required")
 	}
-	fam, err = loadFamily(ctx, q, a.WorkspaceID, false, target, callerID(a))
+	fam, err := loadFamily(ctx, q, a.WorkspaceID, false, target, callerID(a))
 	if err != nil {
-		return fam, nil, err
+		return a, nil, nil, err
 	}
-	path = fam.path(target)
-	if err := requireActive(a, fam.path(callerID(a))); err != nil {
-		return fam, nil, err
+	caller, path = fam.path(callerID(a)), fam.path(target)
+	if err := requireActive(a, caller); err != nil {
+		return a, nil, nil, err
 	}
-	return fam, path, requireManage(a, path)
+	a = narrowed(a, caller)
+	return a, caller, path, requireManage(a, path)
 }
 
-// gateManaged takes the exclusive gate of a principal. It checks authority first, so that a
-// caller without any cannot hold up someone else's transfers; the caller checks again after.
+// requireOwnTree keeps a caller that is bound by a policy inside its own subtree. Even with
+// agents:manage it could otherwise create or take over a principal that its limits do not cover.
+// path is the principal it wants to act on, empty for a new root.
+func requireOwnTree(a domain.Actor, caller, path []node) error {
+	if a.Operator || !hasPolicy(caller) || containsPrincipal(path, a.Principal.ID) {
+		return nil
+	}
+	return domain.Forbidden("a spending policy applies to you, so you can only do this for yourself and your own descendants")
+}
+
+// gateManaged takes the exclusive gate of a principal, and the caller's own gates in shared
+// mode, so that freezing or revoking the caller waits for this action or prevents it. It checks
+// authority first: a caller without any must not hold up someone else's transfers. The caller of
+// this function checks again after it.
 func gateManaged(ctx context.Context, tx pgx.Tx, a domain.Actor, id string) error {
 	if id == "" {
 		return domain.Invalid("a principal is required")
 	}
-	fam, err := loadFamily(ctx, tx, a.WorkspaceID, false, id)
+	fam, err := loadFamily(ctx, tx, a.WorkspaceID, false, id, callerID(a))
 	if err != nil {
 		return err
 	}
 	if id != callerID(a) {
-		if err := requireManage(a, fam.path(id)); err != nil {
+		if err := requireManage(narrowed(a, fam.path(callerID(a))), fam.path(id)); err != nil {
 			return err
 		}
 	}
-	return gateExclusive(ctx, tx, id)
+	return passGates(ctx, tx, a.WorkspaceID, id, id, callerID(a))
 }
 
 func callerID(a domain.Actor) string {

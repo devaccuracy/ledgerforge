@@ -2,7 +2,9 @@ package policy
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 
@@ -49,16 +51,33 @@ func (s *Service) CreatePrincipal(ctx context.Context, a domain.Actor, in domain
 	if err != nil {
 		return out, err
 	}
+	if in.Kind == domain.PrincipalAgent {
+		for _, scope := range humanScopes {
+			if slices.Contains(scopes, scope) {
+				return out, domain.Invalid("an agent can never hold %s", scope).With("field", "scopes").With("scope", scope)
+			}
+		}
+	}
 
 	err = s.write(ctx, a, func(tx pgx.Tx) error {
+		if err := passGates(ctx, tx, a.WorkspaceID, "", in.ParentID, callerID(a)); err != nil {
+			return err
+		}
 		fam, err := loadFamily(ctx, tx, a.WorkspaceID, false, in.ParentID, callerID(a))
 		if err != nil {
 			return err
 		}
-		if err := requireActive(a, fam.path(callerID(a))); err != nil {
+		caller, parent := fam.path(callerID(a)), fam.path(in.ParentID)
+		if err := requireActive(a, caller); err != nil {
 			return err
 		}
-		parent := fam.path(in.ParentID)
+		a := narrowed(a, caller)
+		if !a.Can(domain.ScopeAgentsManage) && (in.ParentID != a.Principal.ID || !a.Can(domain.ScopeAgentsDelegate)) {
+			return a.Require(domain.ScopeAgentsManage)
+		}
+		if err := requireOwnTree(a, caller, parent); err != nil {
+			return err
+		}
 		p := domain.Principal{
 			ID: store.NewID(store.PrefixPrincipal), Kind: in.Kind, Name: name, ExternalID: in.ExternalID,
 			ParentID: in.ParentID, Scopes: scopes, Status: domain.PrincipalActive, Metadata: orEmpty(in.Metadata), CreatedAt: store.Now(),
@@ -158,11 +177,45 @@ func checkLift(a domain.Actor, caller []node, setter string, setterPath []node) 
 	case setter == operatorID:
 		return domain.Forbidden("an operator set this, so only an operator can lift it").With("set_by", setter)
 	case setter != a.Principal.ID && containsPrincipal(caller, setter):
-		return domain.Forbidden("your ancestor %s set this, so you cannot lift it", setter).With("set_by", setter)
+		return domain.Forbidden("your ancestor %s set this, so you cannot lift it", setterLabel(setterPath)).With("set_by", setter)
 	case !a.Can(domain.ScopeAgentsManage) && !containsPrincipal(setterPath, a.Principal.ID):
-		return domain.Forbidden("%s set this, and it is not you or your descendant", setter).With("set_by", setter)
+		return domain.Forbidden("%s set this, and it is not you or your descendant", setterLabel(setterPath)).With("set_by", setter)
 	}
 	return nil
+}
+
+// outranks reports whether a caller has authority over whoever set a freeze or halt: an operator
+// over everyone, an ancestor over its descendants, and agents:manage over delegates that are not
+// the caller's own ancestors. Two managers do not outrank each other.
+func outranks(a domain.Actor, caller []node, setter string, setterPath []node) bool {
+	switch {
+	case a.Operator:
+		return true
+	case setter == operatorID:
+		return false
+	case delegated(a, setterPath):
+		return true
+	case containsPrincipal(caller, setter):
+		return false
+	}
+	return a.Can(domain.ScopeAgentsManage) && !covers(effectiveScopes(setterPath), domain.ScopeAgentsManage)
+}
+
+// checkTakeOver decides what happens to a second freeze or halt. Repeating one's own changes
+// nothing. A stronger caller takes over, so that the first setter can no longer lift it. Anyone
+// else is told who set it, because their own freeze would otherwise be lost silently.
+func checkTakeOver(ctx context.Context, q domain.Querier, a domain.Actor, caller []node, what, setter string) (takeOver bool, err error) {
+	if setter == actorID(a) {
+		return false, nil
+	}
+	path, err := setterPath(ctx, q, a.WorkspaceID, setter)
+	if err != nil {
+		return false, err
+	}
+	if !outranks(a, caller, setter, path) {
+		return false, domain.E(http.StatusConflict, domain.CodeInvalidState, "%s was already stopped by %s, over whom you have no authority", what, setterLabel(path))
+	}
+	return true, nil
 }
 
 // setterPath loads the path of whoever set a freeze or halt.
@@ -187,8 +240,7 @@ func checkUnfreeze(ctx context.Context, q domain.Querier, a domain.Actor, caller
 }
 
 // FreezePrincipal returns once every transfer that was already admitted below id has finished.
-// Freezing again keeps the first freeze, unless the caller could lift it: then the caller's
-// freeze replaces it, so that a weaker freeze cannot shield a principal from a stronger one.
+// The strongest freeze is kept; see checkTakeOver.
 func (s *Service) FreezePrincipal(ctx context.Context, a domain.Actor, id, reason string) (domain.Principal, error) {
 	var out domain.Principal
 	if err := checkReason(reason); err != nil {
@@ -203,6 +255,7 @@ func (s *Service) FreezePrincipal(ctx context.Context, a domain.Actor, id, reaso
 			return err
 		}
 		path, caller := fam.path(id), fam.path(callerID(a))
+		a := narrowed(a, caller)
 		if id != callerID(a) { // anyone may freeze itself
 			if err := requireActive(a, caller); err != nil {
 				return err
@@ -216,7 +269,14 @@ func (s *Service) FreezePrincipal(ctx context.Context, a domain.Actor, id, reaso
 		case domain.PrincipalRevoked:
 			return revokedState(p.ID)
 		case domain.PrincipalFrozen:
-			if p.FrozenBy == actorID(a) || checkUnfreeze(ctx, tx, a, caller, p) != nil {
+			takeOver, err := checkTakeOver(ctx, tx, a, caller, label(p), p.FrozenBy)
+			if e := (*domain.Error)(nil); errors.As(err, &e) {
+				return e.With("status", p.Status).With("frozen_by", p.FrozenBy)
+			}
+			if err != nil {
+				return err
+			}
+			if !takeOver {
 				out = p
 				return nil
 			}
@@ -238,7 +298,7 @@ func (s *Service) UnfreezePrincipal(ctx context.Context, a domain.Actor, id stri
 		if err := gateManaged(ctx, tx, a, id); err != nil {
 			return err
 		}
-		fam, path, err := loadManaged(ctx, tx, a, id)
+		a, caller, path, err := loadManaged(ctx, tx, a, id)
 		if err != nil {
 			return err
 		}
@@ -250,7 +310,7 @@ func (s *Service) UnfreezePrincipal(ctx context.Context, a domain.Actor, id stri
 			out = p
 			return nil
 		}
-		if err := checkUnfreeze(ctx, tx, a, fam.path(callerID(a)), p); err != nil {
+		if err := checkUnfreeze(ctx, tx, a, caller, p); err != nil {
 			return err
 		}
 		p.Status, p.FrozenBy, p.FrozenReason, p.FrozenAt = domain.PrincipalActive, "", "", nil
@@ -282,11 +342,12 @@ func saveStatus(ctx context.Context, tx pgx.Tx, a domain.Actor, p domain.Princip
 func (s *Service) RevokePrincipal(ctx context.Context, a domain.Actor, id string) (domain.Principal, error) {
 	var out domain.Principal
 	err := s.write(ctx, a, func(tx pgx.Tx) error {
-		// Holding this gate means nothing below id is in progress, so no other gate is needed.
+		// Holding this gate means nothing below id is in progress, so the gates of
+		// its descendants are not needed.
 		if err := gateManaged(ctx, tx, a, id); err != nil {
 			return err
 		}
-		_, path, err := loadManaged(ctx, tx, a, id)
+		_, _, path, err := loadManaged(ctx, tx, a, id)
 		if err != nil {
 			return err
 		}

@@ -37,6 +37,7 @@ type evaluation struct {
 	Path      []node            // root first, requester last
 	Ledgers   map[string]string // account ID -> ledger ID, for the accounts in Legs
 	Usage     map[usageKey]usageValue
+	Scales    scales // only for messages; decisions never depend on it
 	Legs      []domain.Leg
 	Intent    *domain.Intent
 	Now       time.Time
@@ -127,11 +128,11 @@ func pathBlocked(path []node) *domain.PolicyOutcome {
 		case domain.PrincipalFrozen:
 			out := deny(domain.CodePolicyFrozen, n.Principal.ID, "frozen",
 				map[string]any{"frozen_by": n.Principal.FrozenBy, "reason": n.Principal.FrozenReason},
-				"principal %s is frozen, which stops it and everything it delegated to", n.Principal.ID)
+				"%s is frozen, which stops it and everything it delegated to", label(n.Principal))
 			return &out
 		case domain.PrincipalRevoked:
 			out := deny(domain.CodePolicyDenied, n.Principal.ID, "revoked", nil,
-				"principal %s is permanently revoked", n.Principal.ID)
+				"%s is permanently revoked", label(n.Principal))
 			return &out
 		}
 	}
@@ -157,11 +158,11 @@ func evaluate(in evaluation) domain.PolicyOutcome {
 	for i, n := range in.Path { // 3
 		if n.Policy != nil && n.Policy.Document.DenyAll {
 			return deny(domain.CodePolicyDenied, n.Principal.ID, "deny_all", nil,
-				"the policy of %s denies every transfer", n.Principal.ID)
+				"the policy of %s denies every transfer", label(n.Principal))
 		}
 		if uncovered == &in.Path[i] {
 			return deny(domain.CodePolicyDenied, n.Principal.ID, "policy_required", nil,
-				"agent %s has no spending policy, and agents are denied by default", n.Principal.ID)
+				"%s has no spending policy, and agents are denied by default", label(n.Principal))
 		}
 	}
 	governed := slices.DeleteFunc(slices.Clone(in.Path), func(n node) bool { return n.Policy == nil })
@@ -170,7 +171,7 @@ func evaluate(in evaluation) domain.PolicyOutcome {
 		for _, n := range governed {
 			if n.Policy.Document.RequireIntent && (in.Intent == nil || blank(in.Intent.Rationale)) {
 				return deny(domain.CodePolicyIntentRequired, n.Principal.ID, "require_intent", nil,
-					"the policy of %s requires a rationale in intent.rationale", n.Principal.ID)
+					"the policy of %s requires a rationale in intent.rationale", label(n.Principal))
 			}
 		}
 	}
@@ -181,7 +182,7 @@ func evaluate(in evaluation) domain.PolicyOutcome {
 			if ruleFor(n.Policy.Document, t.Asset) == nil {
 				return deny(domain.CodePolicyAssetNotAllowed, n.Principal.ID, "asset",
 					map[string]any{"asset": t.Asset, "requested": t.Total.String()},
-					"the policy of %s has no rule for %s", n.Principal.ID, t.Asset)
+					"the policy of %s has no rule for %s", label(n.Principal), t.Asset)
 			}
 		}
 	}
@@ -205,7 +206,7 @@ func evaluate(in evaluation) domain.PolicyOutcome {
 				}
 				return deny(domain.CodePolicyAccountNotAllowed, n.Principal.ID, rule,
 					map[string]any{"account_id": side.account, "leg": i, "asset": leg.Asset, "requested": leg.Amount.String()},
-					"the policy of %s does not allow %s account %s", n.Principal.ID, side.name, side.account)
+					"the policy of %s does not allow %s account %s", label(n.Principal), side.name, side.account)
 			}
 		}
 	}
@@ -216,7 +217,7 @@ func evaluate(in evaluation) domain.PolicyOutcome {
 			if limit != nil && t.Total.Cmp(*limit) > 0 {
 				return deny(domain.CodePolicyMaxTransfer, n.Principal.ID, "max_transfer",
 					limitDetails(t.Asset, *limit, domain.Amount{}, t.Total),
-					"%s %s is over the %s per transfer allowed by the policy of %s", t.Total, t.Asset, *limit, n.Principal.ID)
+					"%s is over the limit of %s per transfer set by the policy of %s", in.Scales.money(t.Total, t.Asset), in.Scales.money(*limit, t.Asset), label(n.Principal))
 			}
 		}
 	}
@@ -234,8 +235,9 @@ func evaluate(in evaluation) domain.PolicyOutcome {
 				d := limitDetails(t.Asset, *w.limit, used, t.Total)
 				addReset(d, w.kind, in.Now)
 				return deny(w.code, n.Principal.ID, w.rule, d,
-					"%s %s would pass the %s of %s: %s of %s is used and %s remains",
-					t.Total, t.Asset, w.rule, n.Principal.ID, used, *w.limit, d["remaining"])
+					"%s would pass the %s limit of %s set by the policy of %s: %s is used and %s remains",
+					in.Scales.money(t.Total, t.Asset), w.word, in.Scales.money(*w.limit, t.Asset), label(n.Principal),
+					in.Scales.money(used, t.Asset), in.Scales.money(remaining(*w.limit, used), t.Asset))
 			}
 		}
 	}
@@ -250,7 +252,7 @@ func evaluate(in evaluation) domain.PolicyOutcome {
 				d := map[string]any{"asset": t.Asset, "limit": *w.limit, "used": used, "requested": int64(1), "remaining": int64(0)}
 				addReset(d, w.kind, in.Now)
 				return deny(domain.CodePolicyVelocity, n.Principal.ID, w.rule, d,
-					"%s already made %d of %d %s transfers allowed per %s", n.Principal.ID, used, *w.limit, t.Asset, w.kind)
+					"%s already made %d of %d %s transfers allowed per %s", label(n.Principal), used, *w.limit, t.Asset, w.kind)
 			}
 		}
 	}
@@ -263,7 +265,7 @@ func evaluate(in evaluation) domain.PolicyOutcome {
 			}
 			out := deny("approval_required", n.Principal.ID, "approval_above",
 				limitDetails(t.Asset, *limit, domain.Amount{}, t.Total),
-				"%s %s is over %s, so the policy of %s requires independent approval", t.Total, t.Asset, *limit, n.Principal.ID)
+				"%s is over %s, so the policy of %s requires independent approval", in.Scales.money(t.Total, t.Asset), in.Scales.money(*limit, t.Asset), label(n.Principal))
 			out.Decision = domain.DecisionApprovalRequired
 			out.Details["approval_ttl_seconds"] = int64(approvalTTL(governed, sums) / time.Second)
 			return out
@@ -273,16 +275,16 @@ func evaluate(in evaluation) domain.PolicyOutcome {
 }
 
 type amountWindow struct {
-	kind, rule string
-	code       domain.Code
-	limit      *domain.Amount
+	kind, rule, word string
+	code             domain.Code
+	limit            *domain.Amount
 }
 
 func amountWindows(r *domain.Rule) [3]amountWindow {
 	return [3]amountWindow{
-		{windowHour, "hourly_limit", domain.CodePolicyHourlyLimit, r.HourlyLimit},
-		{windowDay, "daily_limit", domain.CodePolicyDailyLimit, r.DailyLimit},
-		{windowLifetime, "lifetime_limit", domain.CodePolicyLifetimeLimit, r.LifetimeLimit},
+		{windowHour, "hourly_limit", "hourly", domain.CodePolicyHourlyLimit, r.HourlyLimit},
+		{windowDay, "daily_limit", "daily", domain.CodePolicyDailyLimit, r.DailyLimit},
+		{windowLifetime, "lifetime_limit", "lifetime", domain.CodePolicyLifetimeLimit, r.LifetimeLimit},
 	}
 }
 

@@ -92,44 +92,44 @@ func exceeds(ancestor, field, format string, args ...any) *domain.Error {
 // checkNarrows refuses a child document that claims more than any ancestor allows. Leaving out
 // a limit or list that an ancestor sets claims "no limit", so it is refused too. ledgers maps
 // account IDs to their ledgers, because an account narrows a ledger that contains it.
-func checkNarrows(doc domain.PolicyDocument, ancestors []node, ledgers map[string]string) error {
+func checkNarrows(doc domain.PolicyDocument, ancestors []node, ledgers map[string]string, amounts scales) error {
 	if doc.DenyAll {
 		return nil
 	}
 	if n := uncoveredAgent(ancestors); n != nil {
-		return exceeds(n.Principal.ID, "rules", "agent %s has no policy, so it has nothing to delegate; give it a policy first", n.Principal.ID)
+		return exceeds(n.Principal.ID, "rules", "%s has no policy, so it has nothing to delegate; give it a policy first", label(n.Principal))
 	}
 	for _, n := range ancestors {
 		if n.Policy == nil {
 			continue
 		}
-		id, parent := n.Principal.ID, n.Policy.Document
+		id, name, parent := n.Principal.ID, label(n.Principal), n.Policy.Document
 		if parent.DenyAll {
-			return exceeds(id, "deny_all", "the policy of %s denies every transfer", id)
+			return exceeds(id, "deny_all", "the policy of %s denies every transfer", name)
 		}
 		for _, r := range doc.Rules {
 			pr := ruleFor(parent, r.Asset)
 			if pr == nil {
-				return exceeds(id, "rules", "the policy of %s has no rule for %s", id, r.Asset).With("asset", r.Asset)
+				return exceeds(id, "rules", "the policy of %s has no rule for %s", name, r.Asset).With("asset", r.Asset)
 			}
 			theirs := amountFields(pr)
 			for i, f := range amountFields(&r) {
 				if limit := theirs[i].limit; limit != nil && (f.limit == nil || f.limit.Cmp(*limit) > 0) {
-					return exceeds(id, f.name, "%s for %s must be set and at most %s, the limit of %s", f.name, r.Asset, *limit, id).
+					return exceeds(id, f.name, "%s for %s must be set and at most %s, the limit of %s", f.name, r.Asset, amounts.money(*limit, r.Asset), name).
 						With("asset", r.Asset).With("limit", limit.String())
 				}
 			}
 			counts := countFields(pr)
 			for i, f := range countFields(&r) {
 				if limit := counts[i].limit; limit != nil && (f.limit == nil || *f.limit > *limit) {
-					return exceeds(id, f.name, "%s for %s must be set and at most %d, the limit of %s", f.name, r.Asset, *limit, id).
+					return exceeds(id, f.name, "%s for %s must be set and at most %d, the limit of %s", f.name, r.Asset, *limit, name).
 						With("asset", r.Asset).With("limit", *limit)
 				}
 			}
 			// An omitted lifetime claims nothing: the smallest on the path applies.
 			if r.ApprovalTTLSeconds != nil && ruleTTL(&r) > ruleTTL(pr) {
 				limit := int64(ruleTTL(pr) / time.Second)
-				return exceeds(id, "approval_ttl_seconds", "approval_ttl_seconds for %s must be at most %d, the limit of %s", r.Asset, limit, id).
+				return exceeds(id, "approval_ttl_seconds", "approval_ttl_seconds for %s must be at most %d, the limit of %s", r.Asset, limit, name).
 					With("asset", r.Asset).With("limit", limit)
 			}
 		}
@@ -149,16 +149,16 @@ func checkNarrows(doc domain.PolicyDocument, ancestors []node, ledgers map[strin
 				if len(side.parentAccts) == 0 {
 					field = side.name + "_ledgers"
 				}
-				return exceeds(id, field, "%s restricts %s accounts, so this policy must list the ones it allows", id, side.name)
+				return exceeds(id, field, "%s restricts %s accounts, so this policy must list the ones it allows", name, side.name)
 			}
 			for _, acc := range side.accounts {
 				if !listed(side.parentAccts, side.parentLedgs, acc, ledgers[acc]) {
-					return exceeds(id, field, "the policy of %s does not allow %s account %s", id, side.name, acc).With("value", acc)
+					return exceeds(id, field, "the policy of %s does not allow %s account %s", name, side.name, acc).With("value", acc)
 				}
 			}
 			for _, led := range side.ledgers {
 				if !slices.Contains(side.parentLedgs, led) {
-					return exceeds(id, side.name+"_ledgers", "the policy of %s does not allow %s ledger %s", id, side.name, led).With("value", led)
+					return exceeds(id, side.name+"_ledgers", "the policy of %s does not allow %s ledger %s", name, side.name, led).With("value", led)
 				}
 			}
 		}

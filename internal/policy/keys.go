@@ -171,8 +171,8 @@ func (s *Service) ActAsHuman(ctx context.Context, operator domain.Actor, externa
 				}
 			case err != nil:
 				return err
-			case p.Status == domain.PrincipalRevoked || p.Name == name && slices.Equal(p.Scopes, scopes):
-				return nil // revoked is refused below; otherwise another request made the same change
+			case p.ParentID != "" || p.Status == domain.PrincipalRevoked || p.Name == name && slices.Equal(p.Scopes, scopes):
+				return nil // refused below, or another request made the same change
 			default:
 				if _, err := tx.Exec(ctx, `UPDATE lf.principals SET name = $3, scopes = $4 WHERE workspace_id = $1 AND id = $2`,
 					operator.WorkspaceID, p.ID, name, scopes); err != nil {
@@ -221,8 +221,14 @@ func (s *Service) CreateKey(ctx context.Context, a domain.Actor, principalID str
 	secret := newSecret()
 	hash := sha256.Sum256([]byte(secret))
 	err = s.write(ctx, a, func(tx pgx.Tx) error {
-		_, path, err := loadManaged(ctx, tx, a, principalID)
+		if err := passGates(ctx, tx, a.WorkspaceID, "", principalID, callerID(a)); err != nil {
+			return err
+		}
+		a, caller, path, err := loadManaged(ctx, tx, a, principalID)
 		if err != nil {
+			return err
+		}
+		if err := requireOwnTree(a, caller, path); err != nil {
 			return err
 		}
 		p := path[len(path)-1].Principal
@@ -232,7 +238,12 @@ func (s *Service) CreateKey(ctx context.Context, a domain.Actor, principalID str
 			}
 		}
 		// A key is a grant: whoever holds it can use every scope of the principal.
-		if err := checkGrant(a, effectiveScopes(path), nil); err != nil {
+		// approvals:decide counts even while an ancestor suppresses it, because that can change.
+		scopes := effectiveScopes(path)
+		if slices.Contains(p.Scopes, domain.ScopeApprovalsDecide) {
+			scopes = append(scopes, domain.ScopeApprovalsDecide)
+		}
+		if err := checkGrant(a, scopes, nil); err != nil {
 			return err
 		}
 		if p.Kind == domain.PrincipalHuman && p.ExternalID != "" && !a.Operator && p.ID != a.Principal.ID {
@@ -275,18 +286,27 @@ func (s *Service) ListKeys(ctx context.Context, a domain.Actor, principalID stri
 func (s *Service) RevokeKey(ctx context.Context, a domain.Actor, keyID string) (domain.APIKey, error) {
 	var out domain.APIKey
 	err := s.write(ctx, a, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT `+keyColumns+` FROM lf.api_keys k WHERE k.workspace_id = $1 AND k.id = $2 FOR NO KEY UPDATE`, a.WorkspaceID, keyID)
-		if err != nil {
-			return err
-		}
-		k, err := pgx.CollectExactlyOneRow(rows, scanKey)
+		// Find the owner first: gates come before the key row, as in RevokePrincipal.
+		var owner string
+		err := tx.QueryRow(ctx, `SELECT principal_id FROM lf.api_keys WHERE workspace_id = $1 AND id = $2`, a.WorkspaceID, keyID).Scan(&owner)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return domain.NotFound("key", keyID)
 		}
 		if err != nil {
 			return err
 		}
-		if _, _, err := loadManaged(ctx, tx, a, k.PrincipalID); err != nil {
+		if err := passGates(ctx, tx, a.WorkspaceID, "", owner, callerID(a)); err != nil {
+			return err
+		}
+		if _, _, _, err := loadManaged(ctx, tx, a, owner); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT `+keyColumns+` FROM lf.api_keys k WHERE k.workspace_id = $1 AND k.id = $2 FOR NO KEY UPDATE`, a.WorkspaceID, keyID)
+		if err != nil {
+			return err
+		}
+		k, err := pgx.CollectExactlyOneRow(rows, scanKey)
+		if err != nil {
 			return err
 		}
 		if k.RevokedAt == nil {

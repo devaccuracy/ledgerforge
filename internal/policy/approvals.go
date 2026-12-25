@@ -200,9 +200,12 @@ func (s *Service) decideApproval(ctx context.Context, tx pgx.Tx, a domain.Actor,
 		if len(decider) == 0 {
 			return none, domain.Forbidden("a principal is required to decide an approval")
 		}
+		if err := narrowed(a, decider).Require(domain.ScopeApprovalsDecide); err != nil {
+			return none, err
+		}
 		if root := requester[0].Principal.ID; root == decider[0].Principal.ID {
 			return none, deny(a.Principal.ID, transfer,
-				domain.Denied(domain.CodePolicySelfApproval, "an approval needs someone outside the delegation tree of %s", v.RequestedBy).
+				domain.Denied(domain.CodePolicySelfApproval, "an approval needs someone outside the delegation tree of %s", label(requester[len(requester)-1].Principal)).
 					With("principal_id", v.RequestedBy).With("root_id", root).With("rule", "independent_approval"))
 		}
 		if out := pathBlocked(decider); out != nil {
@@ -235,8 +238,12 @@ func (s *Service) decideApproval(ctx context.Context, tx pgx.Tx, a domain.Actor,
 		if err := loadRuleInput(ctx, tx, ws, &check); err != nil {
 			return none, err
 		}
-		if out := evaluate(check); out.Decision == domain.DecisionDenied {
-			return none, deny(v.RequestedBy, transfer, refusal(out).With("policy_version", check.version()))
+		out, err := check.explained(ctx, tx, ws)
+		if err != nil {
+			return none, err
+		}
+		if out.Decision == domain.DecisionDenied {
+			return none, deny(v.RequestedBy, transfer, refusal(out))
 		}
 	}
 

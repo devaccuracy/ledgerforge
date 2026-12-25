@@ -478,11 +478,11 @@ func TestFreezeWaitsForAdmittedTransferAndStopsTheNext(t *testing.T) {
 
 func TestFreezeAuthority(t *testing.T) {
 	f := setup(t)
-	root := f.agent(nil, domain.ScopeAgentsDelegate)
-	child := f.agent(&root, domain.ScopeAgentsDelegate)
+	root := f.actor(domain.PrincipalService, nil, domain.ScopeAgentsDelegate)
+	child := f.actor(domain.PrincipalService, &root, domain.ScopeAgentsDelegate)
 	leaf := f.agent(&child)
 	admin := f.actor(domain.PrincipalHuman, nil, domain.ScopeAgentsManage)
-	managed := f.agent(&root, domain.ScopeAgentsManage) // manages the workspace from inside root's tree
+	managed := f.actor(domain.PrincipalService, &root, domain.ScopeAgentsManage) // manages the workspace from inside root's tree
 	freeze := func(a, target domain.Actor) error {
 		_, err := f.s.FreezePrincipal(f.ctx, a, target.Principal.ID, "why")
 		return err
@@ -505,9 +505,8 @@ func TestFreezeAuthority(t *testing.T) {
 
 	f.must(freeze(root, leaf))
 	f.code(unfreeze(child, leaf), domain.CodeForbidden) // set by child's ancestor
-	f.must(freeze(child, leaf))                         // keeps root's freeze
-	if by(leaf) != root.Principal.ID {
-		t.Errorf("a weaker freeze replaced the freeze of an ancestor: %s", by(leaf))
+	if e := f.code(freeze(child, leaf), domain.CodeInvalidState); e.Details["frozen_by"] != root.Principal.ID || by(leaf) != root.Principal.ID {
+		t.Errorf("a weaker freeze: %v, frozen by %s", e, by(leaf))
 	}
 	f.must(freeze(f.op, leaf)) // a stronger one does replace it
 	f.code(unfreeze(root, leaf), domain.CodeForbidden)
@@ -598,11 +597,11 @@ func TestCheckSettleAndHolds(t *testing.T) {
 func TestApprovalIndependence(t *testing.T) {
 	f := setup(t)
 	decide := domain.ScopeApprovalsDecide
-	root := f.agent(nil, decide)
-	parent := f.agent(&root, decide)
-	requester := f.agent(&parent, decide)
-	child := f.agent(&requester, decide)
-	sibling := f.agent(&parent, decide)
+	root := f.actor(domain.PrincipalService, nil, decide)
+	parent := f.actor(domain.PrincipalService, &root, decide)
+	requester := f.actor(domain.PrincipalService, &parent, decide)
+	child := f.actor(domain.PrincipalService, &requester, decide)
+	sibling := f.actor(domain.PrincipalService, &parent, decide)
 	other := f.actor(domain.PrincipalHuman, nil, decide)
 	noScope := f.actor(domain.PrincipalHuman, nil, domain.ScopeAll)
 	f.policy(root, usd(func(r *domain.Rule) { r.ApprovalAbove = amt(100) }))
@@ -769,7 +768,7 @@ func atTime(r domain.AdmissionRequest, now time.Time) domain.AdmissionRequest {
 
 func TestKeysAndAuthentication(t *testing.T) {
 	f := setup(t)
-	root := f.agent(nil, domain.ScopeAll, domain.ScopeAgentsManage)
+	root := f.actor(domain.PrincipalService, nil, domain.ScopeAll, domain.ScopeAgentsManage)
 	child := f.agent(&root, domain.ScopeAll)
 	k, err := f.s.CreateKey(f.ctx, f.op, child.Principal.ID, domain.CreateKey{Name: "ci"})
 	f.must(err)
@@ -929,8 +928,12 @@ func TestCreatePrincipal(t *testing.T) {
 	f.code(err, domain.CodeForbidden)
 	_, err = create(f.agent(nil), domain.CreatePrincipal{})
 	f.code(err, domain.CodeForbidden)
-	_, err = create(manager, domain.CreatePrincipal{Scopes: []string{domain.ScopeApprovalsDecide}})
-	f.code(err, domain.CodeForbidden) // not held by the caller
+	_, err = create(manager, domain.CreatePrincipal{Kind: domain.PrincipalService, Scopes: []string{domain.ScopeApprovalsDecide}})
+	f.code(err, domain.CodeForbidden)
+	for _, scope := range humanScopes { // not even an operator can give these to an agent
+		_, err = create(f.op, domain.CreatePrincipal{Scopes: []string{scope}})
+		f.code(err, domain.CodeInvalidRequest)
+	}
 	_, err = create(manager, domain.CreatePrincipal{Kind: domain.PrincipalHuman, ExternalID: "u9"})
 	f.code(err, domain.CodeForbidden)
 	_, err = create(manager, domain.CreatePrincipal{Scopes: []string{"root"}})
@@ -943,9 +946,9 @@ func TestCreatePrincipal(t *testing.T) {
 		t.Errorf("refused requests left %d principals behind", n-agents-1)
 	}
 
-	_, err = create(f.op, domain.CreatePrincipal{ExternalID: "e1", Scopes: []string{domain.ScopeApprovalsDecide}})
+	_, err = create(f.op, domain.CreatePrincipal{Kind: domain.PrincipalService, ExternalID: "e1", Scopes: []string{domain.ScopeApprovalsDecide}})
 	f.must(err)
-	_, err = create(manager, domain.CreatePrincipal{ExternalID: "e1"})
+	_, err = create(manager, domain.CreatePrincipal{Kind: domain.PrincipalService, ExternalID: "e1"})
 	f.code(err, domain.CodeConflict)
 
 	parent := ""
@@ -1004,7 +1007,7 @@ func TestActAsHuman(t *testing.T) {
 
 func TestPutPolicyValidatesAndExplains(t *testing.T) {
 	f := setup(t)
-	root := f.agent(nil, domain.ScopeAgentsDelegate, domain.ScopeAgentsManage)
+	root := f.actor(domain.PrincipalService, nil, domain.ScopeAgentsDelegate, domain.ScopeAgentsManage)
 	child := f.agent(&root)
 	put := func(a, target domain.Actor, doc domain.PolicyDocument) error {
 		_, err := f.s.PutPolicy(f.ctx, a, target.Principal.ID, doc)

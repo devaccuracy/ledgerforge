@@ -370,7 +370,7 @@ func TestIntersectionAgreesWithEvaluate(t *testing.T) {
 			allowed++
 		}
 		last := len(in.Path) - 1
-		if last == 0 || in.Path[last].Policy == nil || checkNarrows(in.Path[last].Policy.Document, in.Path[:last], in.Ledgers) != nil {
+		if last == 0 || in.Path[last].Policy == nil || checkNarrows(in.Path[last].Policy.Document, in.Path[:last], in.Ledgers, nil) != nil {
 			continue
 		}
 		narrowed++
@@ -419,7 +419,7 @@ func TestCheckNarrows(t *testing.T) {
 		tt.change(&doc)
 		// The restricting policy sits two levels up, behind an ancestor without a policy.
 		ancestors := []node{at("root", domain.PrincipalAgent, &parent), at("mid", domain.PrincipalAgent, nil)}
-		err := checkNarrows(doc, ancestors, map[string]string{"acc_1": "led_1", "acc_3": "led_2"})
+		err := checkNarrows(doc, ancestors, map[string]string{"acc_1": "led_1", "acc_3": "led_2"}, nil)
 		if tt.field == "" {
 			if err != nil {
 				t.Errorf("case %d: %v", i, err)
@@ -430,11 +430,11 @@ func TestCheckNarrows(t *testing.T) {
 			t.Errorf("case %d: got %v, want policy_exceeds_parent for %s", i, err, tt.field)
 		}
 	}
-	if err := checkNarrows(good(), []node{at("a", domain.PrincipalAgent, nil)}, nil); !domain.IsCode(err, domain.CodePolicyExceedsParent) {
+	if err := checkNarrows(good(), []node{at("a", domain.PrincipalAgent, nil)}, nil, nil); !domain.IsCode(err, domain.CodePolicyExceedsParent) {
 		t.Errorf("below an agent without a policy: %v", err)
 	}
 	deny := domain.PolicyDocument{DenyAll: true}
-	if err := checkNarrows(good(), []node{at("a", domain.PrincipalAgent, &deny)}, nil); !domain.IsCode(err, domain.CodePolicyExceedsParent) {
+	if err := checkNarrows(good(), []node{at("a", domain.PrincipalAgent, &deny)}, nil, nil); !domain.IsCode(err, domain.CodePolicyExceedsParent) {
 		t.Errorf("below deny_all: %v", err)
 	}
 }
@@ -485,9 +485,45 @@ func TestEffectiveScopes(t *testing.T) {
 		{path([]string{"ledger:read"}, []string{"*"}), []string{"ledger:read"}},
 		{path([]string{"ledger:read"}, []string{"audit:read"}), []string{}},
 	}
+	below := path([]string{"*", "agents:manage", "approvals:decide"}, []string{"agents:manage", "approvals:decide", "ledger:read"})
+	for i := range below { // an agent anywhere on the path drops both scopes
+		p := slices.Clone(below)
+		p[i].Principal.Kind = domain.PrincipalAgent
+		if got := effectiveScopes(p); !slices.Equal(got, []string{"ledger:read"}) {
+			t.Errorf("agent at level %d: %v", i, got)
+		}
+	}
+	if !slices.Contains(below[0].Principal.Scopes, "agents:manage") {
+		t.Error("effectiveScopes changed its input")
+	}
 	for i, tt := range tests {
 		if got := effectiveScopes(tt.path); !slices.Equal(got, tt.want) {
 			t.Errorf("case %d: got %v, want %v", i, got, tt.want)
 		}
+	}
+}
+
+func TestMoneyIsFormattedForReaders(t *testing.T) {
+	s := scales{"USD": 2, "JPY": 0, "BTC": 8}
+	for _, tt := range []struct {
+		amount int64
+		asset  string
+		want   string
+	}{
+		{3000000, "USD", "30,000.00 USD"}, {100, "USD", "1.00 USD"}, {5, "USD", "0.05 USD"}, {0, "USD", "0.00 USD"}, {-123456, "USD", "-1,234.56 USD"},
+		{1234567, "JPY", "1,234,567 JPY"}, {999, "JPY", "999 JPY"}, {1, "BTC", "0.00000001 BTC"}, {1500, "XXX", "1,500 minor units of XXX"},
+	} {
+		if got := s.money(domain.NewAmount(tt.amount), tt.asset); got != tt.want {
+			t.Errorf("got %q, want %q", got, tt.want)
+		}
+	}
+	n := at("prn_1", domain.PrincipalAgent, ptr(usd(func(r *domain.Rule) { r.MaxTransfer = amt(2000000) })))
+	n.Principal.Name = "Supplier payments agent"
+	out := evaluate(evaluation{Path: []node{n}, Legs: []domain.Leg{leg(3000000)}, Scales: s, Now: testNow})
+	if want := "30,000.00 USD is over the limit of 20,000.00 USD per transfer set by the policy of Supplier payments agent"; out.Message != want {
+		t.Errorf("got %q, want %q", out.Message, want)
+	}
+	if out.Details["requested"] != "3000000" || out.Details["limit"] != "2000000" || out.Details["principal_id"] != "prn_1" {
+		t.Errorf("details %v", out.Details)
 	}
 }

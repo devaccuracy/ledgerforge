@@ -82,8 +82,8 @@ func decide(ctx context.Context, q domain.Querier, req domain.AdmissionRequest, 
 		}
 	}
 	ws, id := req.Actor.WorkspaceID, req.Actor.Principal.ID
-	if id == "" && !in.Operator {
-		return in, domain.PolicyOutcome{}, domain.Forbidden("a principal is required to move money")
+	if id == "" { // admissions and transfers belong to a principal, so an operator has to name one
+		return in, domain.PolicyOutcome{}, domain.Invalid("moving money needs a principal; an operator must act as a person")
 	}
 	fam, err := loadFamily(ctx, q, ws, lock, id)
 	if err != nil {
@@ -99,7 +99,29 @@ func decide(ctx context.Context, q domain.Querier, req domain.AdmissionRequest, 
 	if in.Usage, err = loadUsage(ctx, q, ws, in.chargeKeys(), in.Now, lock); err != nil {
 		return in, domain.PolicyOutcome{}, err
 	}
-	return in, evaluate(in), nil
+	out, err := in.explained(ctx, q, ws)
+	return in, out, err
+}
+
+// explained evaluates and, unless the transfer is simply allowed, loads what the message needs:
+// allowed transfers do not pay for that query. A refusal also gets the policy version in force.
+func (in evaluation) explained(ctx context.Context, q domain.Querier, ws string) (domain.PolicyOutcome, error) {
+	out := evaluate(in)
+	if out.Decision == domain.DecisionAllowed {
+		return out, nil
+	}
+	var assets []string
+	for _, t := range totals(in.Legs) {
+		assets = append(assets, t.Asset)
+	}
+	var err error
+	if in.Scales, err = loadScales(ctx, q, ws, assets); err != nil {
+		return out, err
+	}
+	if out = evaluate(in); out.Decision == domain.DecisionDenied {
+		out.Details["policy_version"] = in.version()
+	}
+	return out, nil
 }
 
 // loadRuleInput loads the ledgers of the accounts involved, if any policy restricts by ledger.
@@ -158,16 +180,12 @@ func refusal(out domain.PolicyOutcome) *domain.Error {
 }
 
 func (s *Service) Admit(ctx context.Context, tx pgx.Tx, req domain.AdmissionRequest) (domain.Admission, error) {
-	if req.Actor.Principal.ID == "" {
-		// Admissions and transfers belong to a principal, so an operator has to name one.
-		return domain.Admission{}, domain.Invalid("an operator must act as a person to move money")
-	}
 	in, out, err := decide(ctx, tx, req, true)
 	if err != nil {
 		return domain.Admission{}, err
 	}
 	if out.Decision == domain.DecisionDenied {
-		return domain.Admission{}, refusal(out).With("policy_version", in.version())
+		return domain.Admission{}, refusal(out)
 	}
 	adm := domain.Admission{
 		ID: store.NewID(store.PrefixAdmission), PrincipalID: req.Actor.Principal.ID, TransferID: req.TransferID,
@@ -345,17 +363,18 @@ func (s *Service) Release(ctx context.Context, tx pgx.Tx, transfer domain.Transf
 		return err
 	}
 	// Whatever was not released was captured, so a full release means no capture ever happened.
-	untouched := true
+	untouched, any := true, false
 	for i, c := range charges {
 		back := released[c.asset]
 		charges[i].released = c.released.Add(back)
 		if back.Sign() < 0 || charges[i].released.Cmp(c.amount) > 0 {
 			return fmt.Errorf("release %s %s of transfer %s: %s of %s was already released", back, c.asset, transfer.ID, c.released, c.amount)
 		}
+		any = any || back.Sign() > 0
 		untouched = untouched && charges[i].released.Cmp(c.amount) == 0
 	}
 	count := 0
-	if final && untouched {
+	if final && untouched && any { // a repeated call releases nothing, so it returns no count either
 		count = 1
 	}
 	var principals, assets, kinds, amounts, chargePrincipals, chargeAssets, chargeAmounts []string

@@ -58,14 +58,14 @@ func loadPolicyTarget(ctx context.Context, tx pgx.Tx, a domain.Actor, principalI
 	if err := gateManaged(ctx, tx, a, principalID); err != nil {
 		return nil, err
 	}
-	fam, path, err := loadManaged(ctx, tx, a, principalID)
+	a, caller, path, err := loadManaged(ctx, tx, a, principalID)
 	if err != nil {
 		return nil, err
 	}
-	if containsPrincipal(fam.path(callerID(a)), principalID) {
+	if containsPrincipal(caller, principalID) {
 		return nil, domain.Forbidden("you cannot change your own policy or that of your ancestors")
 	}
-	return path, nil
+	return path, requireOwnTree(a, caller, path)
 }
 
 func (s *Service) PutPolicy(ctx context.Context, a domain.Actor, principalID string, doc domain.PolicyDocument) (domain.Policy, error) {
@@ -90,11 +90,11 @@ func savePolicy(ctx context.Context, tx pgx.Tx, a domain.Actor, target node, anc
 	if err := checkDocument(doc); err != nil {
 		return out, err
 	}
-	doc, ledgers, err := resolveNames(ctx, tx, a.WorkspaceID, doc)
+	doc, ledgers, amounts, err := resolveNames(ctx, tx, a.WorkspaceID, doc)
 	if err != nil {
 		return out, err
 	}
-	if err := checkNarrows(doc, ancestors, ledgers); err != nil {
+	if err := checkNarrows(doc, ancestors, ledgers, amounts); err != nil {
 		return out, err
 	}
 	out = domain.Policy{PrincipalID: target.Principal.ID, Version: 1, Document: doc, UpdatedBy: actorID(a), UpdatedAt: store.Now()}
@@ -115,20 +115,21 @@ func savePolicy(ctx context.Context, tx pgx.Tx, a domain.Actor, target node, anc
 }
 
 // resolveNames checks that everything a document names exists in the workspace, and replaces
-// "@code" with the account ID. It also returns the ledger of every listed account.
-func resolveNames(ctx context.Context, q domain.Querier, ws string, doc domain.PolicyDocument) (domain.PolicyDocument, map[string]string, error) {
+// "@code" with the account ID. It also returns the ledger of every
+// listed account and the scale of every asset.
+func resolveNames(ctx context.Context, q domain.Querier, ws string, doc domain.PolicyDocument) (domain.PolicyDocument, map[string]string, scales, error) {
 	doc.Rules = append([]domain.Rule{}, doc.Rules...)
 	assets := make([]string, len(doc.Rules))
 	for i, r := range doc.Rules {
 		assets[i] = r.Asset
 	}
-	found, err := collectSet(ctx, q, `SELECT code FROM lf.assets WHERE workspace_id = $1 AND code = ANY($2)`, ws, assets)
+	amounts, err := loadScales(ctx, q, ws, assets)
 	if err != nil {
-		return doc, nil, err
+		return doc, nil, nil, err
 	}
 	for _, asset := range assets {
-		if !found[asset] {
-			return doc, nil, domain.Invalid("asset %q does not exist in this workspace", asset).With("field", "rules")
+		if _, ok := amounts[asset]; !ok {
+			return doc, nil, nil, domain.Invalid("asset %q does not exist in this workspace", asset).With("field", "rules")
 		}
 	}
 
@@ -138,20 +139,20 @@ func resolveNames(ctx context.Context, q domain.Querier, ws string, doc domain.P
 		rows, err := q.Query(ctx, `SELECT id, COALESCE('@' || code, ''), ledger_id FROM lf.accounts
 			WHERE workspace_id = $1 AND (id = ANY($2) OR code IN (SELECT substr(n, 2) FROM unnest($2::text[]) n WHERE n LIKE '@%'))`, ws, names)
 		if err != nil {
-			return doc, nil, err
+			return doc, nil, nil, err
 		}
 		var id, code, ledger string
 		if _, err := pgx.ForEachRow(rows, []any{&id, &code, &ledger}, func() error {
 			ids[id], ids[code], ledgers[id] = id, id, ledger
 			return nil
 		}); err != nil {
-			return doc, nil, err
+			return doc, nil, nil, err
 		}
 	}
 	ledgerNames := slices.Concat(doc.SourceLedgers, doc.DestinationLedgers)
-	found, err = collectSet(ctx, q, `SELECT id FROM lf.ledgers WHERE workspace_id = $1 AND id = ANY($2)`, ws, ledgerNames)
+	found, err := collectSet(ctx, q, `SELECT id FROM lf.ledgers WHERE workspace_id = $1 AND id = ANY($2)`, ws, ledgerNames)
 	if err != nil {
-		return doc, nil, err
+		return doc, nil, nil, err
 	}
 	for _, l := range lists(&doc) {
 		var resolved []string
@@ -163,7 +164,7 @@ func resolveNames(ctx context.Context, q domain.Querier, ws string, doc domain.P
 				id = ""
 			}
 			if id == "" {
-				return doc, nil, domain.Invalid("%s %q does not exist in this workspace", kind, name).With("field", l.name)
+				return doc, nil, nil, domain.Invalid("%s %q does not exist in this workspace", kind, name).With("field", l.name)
 			}
 			if !slices.Contains(resolved, id) {
 				resolved = append(resolved, id)
@@ -171,7 +172,7 @@ func resolveNames(ctx context.Context, q domain.Querier, ws string, doc domain.P
 		}
 		*l.items = resolved
 	}
-	return doc, ledgers, nil
+	return doc, ledgers, amounts, nil
 }
 
 func collectSet(ctx context.Context, q domain.Querier, sql, ws string, names []string) (map[string]bool, error) {

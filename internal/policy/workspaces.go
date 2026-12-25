@@ -2,6 +2,7 @@ package policy
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -20,14 +21,21 @@ func (s *Service) GetWorkspace(ctx context.Context, a domain.Actor) (domain.Work
 	return out, err
 }
 
-// HaltWorkspace returns once every transfer that was already admitted has finished.
+// HaltWorkspace returns once every transfer that was already admitted has finished. The
+// strongest halt is kept; see checkTakeOver.
 func (s *Service) HaltWorkspace(ctx context.Context, a domain.Actor, reason string) (domain.Workspace, error) {
 	if err := checkReason(reason); err != nil {
 		return domain.Workspace{}, err
 	}
-	return s.changeHalt(ctx, a, store.EventWorkspaceHalted, func(w *domain.Workspace, lift func() error) (changed bool, err error) {
-		if w.HaltedAt != nil && (w.HaltedBy == actorID(a) || lift() != nil) {
-			return false, nil // as for a freeze, a halt the caller could not lift stays as it is
+	return s.changeHalt(ctx, a, store.EventWorkspaceHalted, func(tx pgx.Tx, a domain.Actor, caller []node, w *domain.Workspace) (changed bool, err error) {
+		if w.HaltedAt != nil {
+			takeOver, err := checkTakeOver(ctx, tx, a, caller, "the workspace", w.HaltedBy)
+			if e := (*domain.Error)(nil); errors.As(err, &e) {
+				return false, e.With("halted_by", w.HaltedBy)
+			}
+			if err != nil || !takeOver {
+				return false, err
+			}
 		}
 		now := store.Now()
 		w.HaltedAt, w.HaltedBy, w.HaltReason = &now, actorID(a), reason
@@ -36,11 +44,15 @@ func (s *Service) HaltWorkspace(ctx context.Context, a domain.Actor, reason stri
 }
 
 func (s *Service) ResumeWorkspace(ctx context.Context, a domain.Actor) (domain.Workspace, error) {
-	return s.changeHalt(ctx, a, store.EventWorkspaceResumed, func(w *domain.Workspace, lift func() error) (changed bool, err error) {
+	return s.changeHalt(ctx, a, store.EventWorkspaceResumed, func(tx pgx.Tx, a domain.Actor, caller []node, w *domain.Workspace) (changed bool, err error) {
 		if w.HaltedAt == nil {
 			return false, nil
 		}
-		if err := lift(); err != nil {
+		setter, err := setterPath(ctx, tx, a.WorkspaceID, w.HaltedBy)
+		if err != nil {
+			return false, err
+		}
+		if err := checkLift(a, caller, w.HaltedBy, setter); err != nil {
 			return false, err
 		}
 		w.HaltedAt, w.HaltedBy, w.HaltReason = nil, "", ""
@@ -48,13 +60,15 @@ func (s *Service) ResumeWorkspace(ctx context.Context, a domain.Actor) (domain.W
 	})
 }
 
-func (s *Service) changeHalt(ctx context.Context, a domain.Actor, event string, change func(w *domain.Workspace, lift func() error) (bool, error)) (domain.Workspace, error) {
+type haltChange func(tx pgx.Tx, a domain.Actor, caller []node, w *domain.Workspace) (changed bool, err error)
+
+func (s *Service) changeHalt(ctx context.Context, a domain.Actor, event string, change haltChange) (domain.Workspace, error) {
 	var out domain.Workspace
 	if err := a.Require(domain.ScopeAgentsManage); err != nil {
 		return out, err
 	}
 	err := s.write(ctx, a, func(tx pgx.Tx) error {
-		if err := gateExclusive(ctx, tx, a.WorkspaceID); err != nil {
+		if err := passGates(ctx, tx, a.WorkspaceID, a.WorkspaceID, callerID(a)); err != nil {
 			return err
 		}
 		fam, err := loadFamily(ctx, tx, a.WorkspaceID, false, callerID(a))
@@ -65,22 +79,23 @@ func (s *Service) changeHalt(ctx context.Context, a domain.Actor, event string, 
 		if err := requireActive(a, caller); err != nil {
 			return err
 		}
-		out = fam.workspace
-		changed, err := change(&out, func() error {
-			setter, err := setterPath(ctx, tx, a.WorkspaceID, out.HaltedBy)
-			if err != nil {
-				return err
-			}
-			return checkLift(a, caller, out.HaltedBy, setter)
-		})
-		if err != nil || !changed {
+		a := narrowed(a, caller)
+		if err := a.Require(domain.ScopeAgentsManage); err != nil {
 			return err
+		}
+		w := fam.workspace
+		changed, err := change(tx, a, caller, &w)
+		if err != nil {
+			return err
+		}
+		if out = w; !changed {
+			return nil
 		}
 		if _, err := tx.Exec(ctx, `UPDATE lf.workspaces SET halted_at = $2, halted_by = $3, halt_reason = $4 WHERE id = $1`,
-			a.WorkspaceID, out.HaltedAt, nullable(out.HaltedBy), nullable(out.HaltReason)); err != nil {
+			a.WorkspaceID, w.HaltedAt, nullable(w.HaltedBy), nullable(w.HaltReason)); err != nil {
 			return err
 		}
-		_, err = store.Append(ctx, tx, a.WorkspaceID, event, a.WorkspaceID, actorID(a), out)
+		_, err = store.Append(ctx, tx, a.WorkspaceID, event, a.WorkspaceID, actorID(a), w)
 		return err
 	})
 	return out, err

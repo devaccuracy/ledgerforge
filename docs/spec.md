@@ -90,7 +90,15 @@ schema in `internal/store/migrations` defines storage. If they disagree, fix the
   (`scope_exceeds_parent`). `*` never includes `agents:manage` or `approvals:decide`.
   A caller cannot grant scopes it does not hold, unless it is an operator.
 - **An agent can never hold `agents:manage` or `approvals:decide`.** Only services and humans can,
-  so no agent can create authority outside its own tree or approve a payment.
+  so no agent can create authority outside its own tree or approve a payment. They are refused at
+  creation, and ignored for every principal with an agent on its path.
+- Only an operator can grant `approvals:decide`, or create a key for a principal that holds it.
+  People get it through `Act-As`.
+- A caller with a policy on its own path cannot create roots, and cannot create keys, change
+  policies or create children outside its own subtree, even with `agents:manage`; otherwise it
+  could escape its own limits. It may still freeze others, which only reduces authority.
+- An action of a caller that is being frozen or revoked either finishes before the freeze or
+  revocation returns, or is refused.
 - Keys look like `lfk_<26 char id>_<43 char secret>`. Only a SHA-256 hash of the secret is
   stored; it has 256 random bits, so a slow hash adds nothing. Compare in constant time.
   Status, expiry and revocation are read from PostgreSQL on every request. A revoked
@@ -128,7 +136,8 @@ step the ancestor nearest the root is reported:
 - Released funds return to the windows they were charged to, for all ancestors. Reversals never
   give budget back.
 - Refusal details: `principal_id` (whose rule), `rule`, `asset`, `limit`, `used`, `requested`,
-  `remaining`. Amounts are strings.
+  `remaining`. Amounts are strings in minor units. Messages are for people and models: they show
+  amounts in the asset's scale (`30,000.00 USD`) and principals by name.
 - A child policy may only narrow: every limit at most its parent's effective limit, every list
   a subset, no new asset. Otherwise `policy_exceeds_parent` (422) naming the field. Tightening a
   parent later is always allowed, because evaluation intersects anyway.
@@ -154,6 +163,10 @@ step the ancestor nearest the root is reported:
   unfrozen. Nobody can unfreeze themselves, or a freeze set by an ancestor or operator.
 - Freezing needs `agents:manage`, or `agents:delegate` over one's own descendants. An agent may
   also freeze itself.
+- The strongest freeze is kept. Freezing a principal that is already frozen takes the freeze over,
+  and records an event, if the caller has authority over whoever set it: an operator over everyone,
+  an ancestor over its descendants, `agents:manage` over a caller without it. Otherwise it fails with
+  `invalid_state` (409) and `frozen_by`. Halts work the same way, with `halted_by`.
 - Halting stops the whole workspace in the same way, for every caller except releases and reads.
 - LedgerForge cannot recall money already sent on an external payment rail.
 

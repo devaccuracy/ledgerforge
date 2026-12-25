@@ -25,13 +25,21 @@ func cleanScopes(scopes []string) ([]string, error) {
 	return slices.Compact(out), nil
 }
 
+// humanScopes can never be held by an agent or by anything below one: with them an agent could
+// create authority outside its own tree, or approve payments.
+var humanScopes = []string{domain.ScopeAgentsManage, domain.ScopeApprovalsDecide}
+
 // effectiveScopes intersects scopes along the path. Children are created with a subset, but a
-// human's scopes can shrink later, and then everything below shrinks with it.
+// human's scopes can shrink later, and then everything below shrinks with it. humanScopes are
+// dropped below any agent, whatever the stored rows say.
 func effectiveScopes(path []node) []string {
 	if len(path) == 0 {
 		return []string{}
 	}
-	held := path[0].Principal.Scopes
+	held := slices.Clone(path[0].Principal.Scopes)
+	if slices.ContainsFunc(path, func(n node) bool { return n.Principal.Kind == domain.PrincipalAgent }) {
+		held = slices.DeleteFunc(held, func(scope string) bool { return slices.Contains(humanScopes, scope) })
+	}
 	for _, n := range path[1:] {
 		var next []string
 		for _, scope := range append([]string{domain.ScopeAll}, domain.AllScopes...) {
@@ -47,7 +55,17 @@ func effectiveScopes(path []node) []string {
 	return append([]string{}, held...)
 }
 
-// checkGrant refuses scopes that the parent or the caller does not hold.
+// narrowed limits the caller to what it holds now: its scopes may have shrunk since it was
+// authenticated. path is the caller's current delegation path.
+func narrowed(a domain.Actor, path []node) domain.Actor {
+	if !a.Operator {
+		a.Principal.Scopes = effectiveScopes(append(slices.Clone(path), node{Principal: a.Principal}))
+	}
+	return a
+}
+
+// checkGrant refuses scopes that the parent or the caller does not hold. Only an operator grants
+// approvals:decide: otherwise a requester could make itself an approver.
 func checkGrant(a domain.Actor, scopes []string, parent []node) error {
 	if len(parent) > 0 {
 		held := effectiveScopes(parent)
@@ -60,6 +78,9 @@ func checkGrant(a domain.Actor, scopes []string, parent []node) error {
 		}
 	}
 	for _, scope := range scopes {
+		if scope == domain.ScopeApprovalsDecide && !a.Operator {
+			return domain.Forbidden("only an operator can grant the %s scope", scope).With("scope", scope)
+		}
 		if !a.Can(scope) {
 			return domain.Forbidden("you cannot grant the %s scope, because you do not hold it", scope).With("required_scope", scope)
 		}
