@@ -72,9 +72,9 @@ type LegAmount struct {
 type CaptureTransfer struct {
 	// Reference identifies this capture, so repeating it cannot capture twice. It is unique
 	// per transfer and required with KeepOpen, because only then can a second capture succeed.
-	Reference string `json:"reference"`
-	Legs     []LegAmount `json:"legs"`
-	KeepOpen bool        `json:"keep_open"`
+	Reference string      `json:"reference"`
+	Legs      []LegAmount `json:"legs"`
+	KeepOpen  bool        `json:"keep_open"`
 }
 
 // ReverseTransfer moves posted funds back. No legs means everything not yet reversed.
