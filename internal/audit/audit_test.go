@@ -528,13 +528,18 @@ func BenchmarkVerify100k(b *testing.B) {
 	start := time.Now()
 	sealed := f.seal(1000)
 	b.Logf("sealed %d events in %v", sealed, time.Since(start))
+	run := func(b *testing.B) {
+		for b.Loop() {
+			if r := f.clean("benchmark"); r.Entries != 2*n {
+				b.Fatalf("%+v", r)
+			}
+		}
+		b.ReportMetric(2*n*float64(b.N)/b.Elapsed().Seconds(), "entries/s")
+	}
+	// Statistics are missing right after an import, and the query plans must survive that.
+	b.Run("without statistics", run)
 	if _, err := f.db.Pool.Exec(ctx, `ANALYZE`); err != nil {
 		b.Fatal(err)
 	}
-	for b.Loop() {
-		if r := f.clean("benchmark"); r.Entries != 2*n {
-			b.Fatalf("%+v", r)
-		}
-	}
-	b.ReportMetric(2*n*float64(b.N)/b.Elapsed().Seconds(), "entries/s")
+	b.Run("with statistics", run)
 }

@@ -62,6 +62,11 @@ func (s *Service) Verify(ctx context.Context, a domain.Actor, anchor []domain.Ch
 	err := s.db.ReadWorkspace(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
 		v := verifier{ctx: ctx, tx: tx, svc: s, ws: a.WorkspaceID, out: findings{list: []domain.Finding{}, byKind: map[string]int{}}}
 		report = domain.AuditReport{Anchored: len(anchor) > 0, CheckedAt: store.Now()}
+		// Every check reads whole tables. On tables without statistics, such as after an import,
+		// the planner may still pick nested loops, which take hours instead of seconds.
+		if _, err := tx.Exec(ctx, `SELECT set_config('enable_nestloop', 'off', true), set_config('work_mem', '64MB', true)`); err != nil {
+			return err
+		}
 		err := tx.QueryRow(ctx, `SELECT
 			(SELECT count(*) FROM lf.accounts WHERE workspace_id = $1), (SELECT count(*) FROM lf.entries WHERE workspace_id = $1),
 			(SELECT count(*) FROM lf.transfers WHERE workspace_id = $1), (SELECT count(*) FROM lf.events WHERE workspace_id = $1),
