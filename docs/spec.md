@@ -232,7 +232,7 @@ scopes and policy, 404, 409 conflicts and wrong state, 422 funds and limits on h
 | POST, GET /v2/transfers; GET /v2/transfers/{id} | transfers:write / transfers:read | 201 new, 200 replayed with `Idempotent-Replayed: true`, 202 awaiting approval |
 | POST /v2/transfers/preview; POST /v2/transfers/batch | transfers:write | batch body `{"transfers":[]}` |
 | POST /v2/transfers/{id}/capture, /release, /reverse, /reverse/preview | transfers:write | |
-| GET /v2/transfers/{id}/receipts | audit:read | |
+| GET /v2/transfers/{id}/receipts | audit:read | 409 `invalid_state` with `pending` until every event is sealed, normally a second or two |
 | POST, GET /v2/agents; GET /v2/agents/{id} | agents:delegate or agents:manage / agents:read | all principal kinds |
 | POST /v2/agents/{id}/freeze, /unfreeze, /revoke | see Freeze | |
 | POST, GET /v2/agents/{id}/keys; DELETE /v2/keys/{id} | agents:manage, or own descendants | |
