@@ -172,6 +172,7 @@ func (a *app) connect(ctx context.Context) (services, config, *slog.Logger, erro
 		return services{}, c, nil, err
 	}
 	log := slog.New(slog.NewJSONHandler(a.stderr, &slog.HandlerOptions{Level: c.logLevel}))
+	slog.SetDefault(log) // the sealer and the scheduler report background failures here
 	s, err := a.open(ctx, c)
 	return s, c, log, err
 }
