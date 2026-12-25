@@ -110,6 +110,9 @@ func savePolicy(ctx context.Context, tx pgx.Tx, a domain.Actor, target node, anc
 	if err != nil {
 		return out, err
 	}
+	if err := retryScheduled(ctx, tx, a.WorkspaceID); err != nil {
+		return out, err
+	}
 	_, err = store.Append(ctx, tx, a.WorkspaceID, store.EventPolicyUpdated, out.PrincipalID, actorID(a), out)
 	return out, err
 }
@@ -205,10 +208,23 @@ func (s *Service) DeletePolicy(ctx context.Context, a domain.Actor, principalID 
 		if err != nil {
 			return err
 		}
+		if err := retryScheduled(ctx, tx, a.WorkspaceID); err != nil {
+			return err
+		}
 		_, err = store.Append(ctx, tx, a.WorkspaceID, store.EventPolicyDeleted, principalID, actorID(a),
 			map[string]any{"principal_id": principalID, "version": version})
 		return err
 	})
+}
+
+// retryScheduled makes scheduled transfers that were put off after a failure due again, because
+// a new policy may have removed the cause. It passes over a transfer that is executing now, so
+// it never waits for a transaction that waits for this one.
+func retryScheduled(ctx context.Context, tx pgx.Tx, workspaceID string) error {
+	_, err := tx.Exec(ctx, `UPDATE lf.transfers SET next_attempt_at = NULL WHERE id IN (
+		SELECT id FROM lf.transfers WHERE workspace_id = $1 AND status = 'scheduled' AND next_attempt_at IS NOT NULL
+		ORDER BY id FOR UPDATE SKIP LOCKED)`, workspaceID)
+	return err
 }
 
 func (s *Service) EffectivePolicy(ctx context.Context, a domain.Actor, principalID string) (domain.EffectivePolicy, error) {
