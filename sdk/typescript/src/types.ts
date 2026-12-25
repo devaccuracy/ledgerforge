@@ -114,7 +114,7 @@ export interface APIKey {
   secret?: string;
   expires_at?: Time; revoked_at?: Time; last_used_at?: Time; created_at: Time;
 }
-export interface CreateKey { name?: string; expires_at?: Time }
+export interface CreateKey { name: string; expires_at?: Time }
 
 /** Limits for one asset. A missing limit is unlimited; "0" is a real limit. */
 export interface Rule {

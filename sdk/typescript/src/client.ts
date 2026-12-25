@@ -194,7 +194,7 @@ class Agents {
 class Keys {
   constructor(private readonly http: Http) {}
   /** The only response with `secret`. */
-  create(agentId: string, input: t.CreateKey = {}): Promise<t.APIKey> { return this.http.post(`/v2/agents/${id(agentId)}/keys`, input); }
+  create(agentId: string, input: t.CreateKey): Promise<t.APIKey> { return this.http.post(`/v2/agents/${id(agentId)}/keys`, input); }
   async list(agentId: string): Promise<t.APIKey[]> { return (await this.http.get<t.Page<t.APIKey>>(`/v2/agents/${id(agentId)}/keys`)).data; }
   async revoke(keyId: string): Promise<t.APIKey> { return (await this.http.send<t.APIKey>("DELETE", `/v2/keys/${id(keyId)}`)).data; }
 }

@@ -1561,7 +1561,7 @@ paths:
           schema:
             type: string
       requestBody:
-        required: false
+        required: true
         content:
           application/json:
             schema:
@@ -4327,9 +4327,13 @@ components:
             require_intent: true
     CreateKey:
       type: object
+      required:
+        - name
       properties:
         name:
           type: string
+          minLength: 1
+          maxLength: 200
         expires_at:
           type: string
           format: date-time

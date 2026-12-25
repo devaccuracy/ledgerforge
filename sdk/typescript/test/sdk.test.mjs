@@ -100,7 +100,7 @@ test("retries only where it is safe", async () => {
   await assert.rejects(lf.me(), LedgerForgeError);
   assert.equal(requests.length, 3);
 
-  for (const call of [() => lf.transfers.capture("t"), () => lf.transfers.release("t"), () => lf.keys.create("p"), () => lf.approvals.approve("a"), () => lf.accounts.update("a", {})]) {
+  for (const call of [() => lf.transfers.capture("t"), () => lf.transfers.release("t"), () => lf.keys.create("p", { name: "k" }), () => lf.approvals.approve("a"), () => lf.accounts.update("a", {})]) {
     requests = []; replies = [];
     reply(0);
     await assert.rejects(call(), ConnectionError);

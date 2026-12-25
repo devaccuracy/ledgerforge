@@ -133,7 +133,7 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(len(Stub.requests), 3)
 
         lf = self.lf
-        for call in (lambda: lf.transfers.capture("t"), lambda: lf.transfers.release("t"), lambda: lf.keys.create("p"),
+        for call in (lambda: lf.transfers.capture("t"), lambda: lf.transfers.release("t"), lambda: lf.keys.create("p", {"name": "k"}),
                      lambda: lf.approvals.approve("a"), lambda: lf.accounts.update("a", {})):
             Stub.requests, Stub.replies = [], [(0, None, {})]
             self.assertRaises(ConnectionFailed, call)

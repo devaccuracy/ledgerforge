@@ -262,9 +262,9 @@ _KeyList = list[t.APIKey]
 
 
 class Keys(_Resource):
-    def create(self, agent_id: str, key: t.CreateKey | None = None) -> t.APIKey:
+    def create(self, agent_id: str, key: t.CreateKey) -> t.APIKey:
         """The only response with secret."""
-        return self._http.post(_path("agents", agent_id, "keys"), key or {})
+        return self._http.post(_path("agents", agent_id, "keys"), key)
 
     def list(self, agent_id: str) -> _KeyList:
         return self._http.get(_path("agents", agent_id, "keys"))["data"]

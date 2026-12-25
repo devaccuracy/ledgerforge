@@ -278,7 +278,7 @@ type APIKey struct {
 }
 
 type CreateKey struct {
-	Name      string     `json:"name,omitempty"`
+	Name      string     `json:"name"`
 	ExpiresAt *time.Time `json:"expires_at,omitempty"`
 }
 

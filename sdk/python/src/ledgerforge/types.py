@@ -247,7 +247,7 @@ class APIKey(TypedDict):
 
 
 class CreateKey(TypedDict):
-    name: NotRequired[str]
+    name: str
     expires_at: NotRequired[Time]
 
 
