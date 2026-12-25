@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -113,35 +114,230 @@ func (f *fixture) waits(what string, hold func(tx pgx.Tx) error, fn func() error
 
 func TestRevocationWaitsForActionsOfTheCaller(t *testing.T) {
 	f := setup(t)
-	for name, action := range map[string]func(m, x domain.Actor) error{
-		"create key": func(m, x domain.Actor) error {
+	// Each action is stalled by a row lock that it meets after it checked its caller. The locks
+	// on the workspace let events through, so that only the gates can hold up the stop.
+	const lockTarget = `SELECT 1 FROM lf.principals WHERE id = $1 FOR UPDATE`
+	const lockWorkspace = `SELECT 1 FROM lf.workspaces WHERE id = $1 FOR SHARE`
+	halt := func(m, _ domain.Actor) error { _, err := f.s.HaltWorkspace(f.ctx, m, ""); return err }
+	actions := map[string]struct {
+		stall   string
+		prepare func(m, x domain.Actor) error
+		run     func(m, x domain.Actor) error
+	}{
+		"create key": {lockTarget, nil, func(m, x domain.Actor) error {
 			_, err := f.s.CreateKey(f.ctx, m, x.Principal.ID, domain.CreateKey{Name: "k"})
 			return err
-		},
-		"create child": func(m, x domain.Actor) error {
+		}},
+		"create child": {lockTarget, nil, func(m, x domain.Actor) error {
 			_, err := f.s.CreatePrincipal(f.ctx, m, domain.CreatePrincipal{Name: "c", ParentID: x.Principal.ID})
 			return err
-		},
-	} {
-		for kind, stop := range map[string]func(id string) error{
-			"revoke": func(id string) error { _, err := f.s.RevokePrincipal(f.ctx, f.op, id); return err },
-			"freeze": func(id string) error { _, err := f.s.FreezePrincipal(f.ctx, f.op, id, ""); return err },
-		} {
-			m := f.actor(domain.PrincipalService, nil, domain.ScopeAgentsManage)
+		}},
+		"halt":   {lockWorkspace, nil, halt},
+		"resume": {lockWorkspace, halt, func(m, _ domain.Actor) error { _, err := f.s.ResumeWorkspace(f.ctx, m); return err }},
+	}
+	stops := map[string]struct {
+		run  func(m domain.Actor) error
+		code domain.Code
+	}{
+		"revoke":     {func(m domain.Actor) error { _, err := f.s.RevokePrincipal(f.ctx, f.op, m.Principal.ID); return err }, domain.CodeUnauthenticated},
+		"freeze":     {func(m domain.Actor) error { _, err := f.s.FreezePrincipal(f.ctx, f.op, m.Principal.ID, ""); return err }, domain.CodeForbidden},
+		"revoke key": {func(m domain.Actor) error { _, err := f.s.RevokeKey(f.ctx, f.op, m.KeyID); return err }, domain.CodeUnauthenticated},
+	}
+	for name, action := range actions {
+		for kind, stop := range stops {
+			_, err := f.s.ResumeWorkspace(f.ctx, f.op)
+			f.must(err)
+			m := f.login(f.actor(domain.PrincipalService, nil, domain.ScopeAgentsManage))
 			x := f.actor(domain.PrincipalService, nil)
+			if action.prepare != nil {
+				f.must(action.prepare(m, x))
+			}
+			target := x.Principal.ID
+			if action.stall == lockWorkspace {
+				target = f.ws
+			}
 			acted := make(chan error, 1)
-			// The row lock stalls the action after it checked its caller. The stop must then wait.
-			err := f.waits(kind+" during "+name, func(tx pgx.Tx) error {
-				if _, err := tx.Exec(f.ctx, `SELECT 1 FROM lf.principals WHERE id = $1 FOR UPDATE`, x.Principal.ID); err != nil {
+			err = f.waits(kind+" during "+name, func(tx pgx.Tx) error {
+				if _, err := tx.Exec(f.ctx, action.stall, target); err != nil {
 					return err
 				}
-				go func() { acted <- action(m, x) }()
+				go func() { acted <- action.run(m, x) }()
 				time.Sleep(250 * time.Millisecond)
 				return nil
-			}, func() error { return stop(m.Principal.ID) })
+			}, func() error { return stop.run(m) })
 			f.must(err)
 			f.must(<-acted) // it finished first
-			f.code(action(m, x), domain.CodeForbidden)
+			if err := action.run(m, x); !domain.IsCode(err, stop.code) {
+				t.Errorf("%s after %s: got %v, want %s", name, kind, err, stop.code)
+			}
+		}
+	}
+}
+
+// login gives a principal a key and returns the actor that authenticating with it yields.
+func (f *fixture) login(a domain.Actor) domain.Actor {
+	f.Helper()
+	k, err := f.s.CreateKey(f.ctx, f.op, a.Principal.ID, domain.CreateKey{Name: "login"})
+	f.must(err)
+	a, err = f.s.Authenticate(f.ctx, k.Secret)
+	f.must(err)
+	return a
+}
+
+func TestRevokedKeyMovesNoMoney(t *testing.T) {
+	f := setup(t)
+	agent := f.agent(nil, domain.ScopeTransfersWrite)
+	f.policy(agent, usd(func(r *domain.Rule) { r.ApprovalAbove = amt(100) }))
+	held, _, err := f.submit(f.request(agent, 5), domain.ModeHold)
+	f.must(err)
+	waiting, err := f.spend(agent, 101)
+	f.must(err)
+	moves := map[string]func(tx pgx.Tx, a domain.Actor) error{
+		"admit": func(tx pgx.Tx, a domain.Actor) error { _, err := f.s.Admit(f.ctx, tx, f.request(a, 1)); return err },
+		"budgets": func(tx pgx.Tx, a domain.Actor) error {
+			return f.s.LockBudgets(f.ctx, tx, []domain.AdmissionRequest{f.request(a, 1)})
+		},
+		"settle":  func(tx pgx.Tx, a domain.Actor) error { return f.s.CheckSettle(f.ctx, tx, held, a) },
+		"release": func(tx pgx.Tx, a domain.Actor) error { return f.s.CheckRelease(f.ctx, tx, held, a) },
+	}
+	for name, move := range moves {
+		a := f.login(agent)
+		f.must(f.waits("revoke key during "+name, func(tx pgx.Tx) error { return move(tx, a) },
+			func() error { _, err := f.s.RevokeKey(f.ctx, f.op, a.KeyID); return err }))
+		f.code(f.tx(func(tx pgx.Tx) error { return move(tx, a) }), domain.CodeUnauthenticated)
+		f.must(f.tx(func(tx pgx.Tx) error { return move(tx, f.login(agent)) })) // other keys go on
+	}
+
+	// An expired key is as dead as a revoked one, also when it expires while a request runs.
+	expired := f.login(agent)
+	_, err = f.db.Pool.Exec(f.ctx, `UPDATE lf.api_keys SET expires_at = now() WHERE id = $1`, expired.KeyID)
+	f.must(err)
+	f.code(f.tx(func(tx pgx.Tx) error { return moves["admit"](tx, expired) }), domain.CodeUnauthenticated)
+	_, err = f.s.Preview(f.ctx, f.db.Pool, f.request(expired, 1))
+	f.code(err, domain.CodeUnauthenticated)
+	// A key ID vouches only for its own principal.
+	other := f.login(f.actor(domain.PrincipalService, nil))
+	other.Principal = agent.Principal
+	f.code(f.tx(func(tx pgx.Tx) error { return moves["admit"](tx, other) }), domain.CodeUnauthenticated)
+
+	approver := f.login(f.actor(domain.PrincipalService, nil, domain.ScopeApprovalsDecide))
+	_, err = f.s.RevokeKey(f.ctx, f.op, approver.KeyID)
+	f.must(err)
+	_, err = f.s.DecideApproval(f.ctx, approver, waiting.ApprovalID, domain.DecideApproval{Approve: true})
+	f.code(err, domain.CodeUnauthenticated)
+}
+
+func TestBoundManagerLiftsOnlyItsOwnStops(t *testing.T) {
+	f := setup(t)
+	bound := f.actor(domain.PrincipalService, nil, domain.ScopeAgentsManage, domain.ScopeAgentsDelegate, domain.ScopeTransfersWrite)
+	kid := f.agent(&bound, domain.ScopeAgentsDelegate)
+	grandkid := f.agent(&kid)
+	stranger := f.agent(nil, domain.ScopeAgentsDelegate)
+	boss := f.actor(domain.PrincipalHuman, nil, domain.ScopeAgentsManage)
+	f.policy(bound, usd(nil))
+	freeze := func(a, x domain.Actor) error {
+		_, err := f.s.FreezePrincipal(f.ctx, a, x.Principal.ID, "")
+		return err
+	}
+	unfreeze := func(a, x domain.Actor) error {
+		_, err := f.s.UnfreezePrincipal(f.ctx, a, x.Principal.ID)
+		return err
+	}
+	halt := func(a domain.Actor) error { _, err := f.s.HaltWorkspace(f.ctx, a, ""); return err }
+	resume := func(a domain.Actor) error { _, err := f.s.ResumeWorkspace(f.ctx, a); return err }
+
+	f.must(halt(boss))
+	f.code(resume(bound), domain.CodeForbidden)
+	f.must(resume(boss))
+	f.must(freeze(boss, kid))
+	f.code(unfreeze(bound, kid), domain.CodeForbidden)
+	f.must(unfreeze(boss, kid))
+	f.must(freeze(stranger, stranger))
+	f.code(unfreeze(bound, stranger), domain.CodeForbidden)
+	f.code(freeze(bound, stranger), domain.CodeInvalidState) // nor does it outrank a stranger
+
+	f.must(freeze(kid, grandkid)) // set by its descendant, and by itself
+	f.must(unfreeze(bound, grandkid))
+	f.must(halt(bound))
+	f.must(resume(bound))
+	// A free manager outranks a bound one, so its stop cannot be undone by the first setter.
+	f.must(halt(bound))
+	f.must(halt(boss))
+	f.code(resume(bound), domain.CodeForbidden)
+}
+
+func TestKeysOfPeopleComeFromAnOperator(t *testing.T) {
+	f := setup(t)
+	ada, err := f.s.ActAsHuman(f.ctx, f.op, "u1", "Ada", []string{domain.ScopeAgentsManage})
+	f.must(err)
+	manager := f.actor(domain.PrincipalService, nil, domain.ScopeAgentsManage)
+	for _, a := range []domain.Actor{ada, manager} { // a later grant would reach a key made now
+		_, err = f.s.CreateKey(f.ctx, a, ada.Principal.ID, domain.CreateKey{Name: "own"})
+		if e := f.code(err, domain.CodeForbidden); !strings.Contains(e.Message, "service") {
+			t.Errorf("message %q does not say what to do instead", e.Message)
+		}
+	}
+	_, err = f.s.CreateKey(f.ctx, f.op, ada.Principal.ID, domain.CreateKey{Name: "cli"})
+	f.must(err)
+}
+
+// A refused caller must not take an exclusive gate, which would hold up everyone else.
+func TestRefusedCallersStallNobody(t *testing.T) {
+	f := setup(t)
+	m := f.actor(domain.PrincipalService, nil, domain.ScopeAgentsManage)
+	agent := f.agent(nil)
+	f.policy(agent, usd(nil))
+	k, err := f.s.CreateKey(f.ctx, f.op, agent.Principal.ID, domain.CreateKey{Name: "k"})
+	f.must(err)
+	_, err = f.s.FreezePrincipal(f.ctx, f.op, m.Principal.ID, "")
+	f.must(err)
+	id := agent.Principal.ID
+	for name, attempt := range map[string]func() error{
+		"halt":       func() error { _, err := f.s.HaltWorkspace(f.ctx, m, ""); return err },
+		"resume":     func() error { _, err := f.s.ResumeWorkspace(f.ctx, m); return err },
+		"freeze":     func() error { _, err := f.s.FreezePrincipal(f.ctx, m, id, ""); return err },
+		"unfreeze":   func() error { _, err := f.s.UnfreezePrincipal(f.ctx, m, id); return err },
+		"revoke":     func() error { _, err := f.s.RevokePrincipal(f.ctx, m, id); return err },
+		"put policy": func() error { _, err := f.s.PutPolicy(f.ctx, m, id, usd(nil)); return err },
+		"revoke key": func() error { _, err := f.s.RevokeKey(f.ctx, m, k.ID); return err },
+	} {
+		done := make(chan error, 1)
+		f.must(f.tx(func(tx pgx.Tx) error {
+			if _, err := f.s.Admit(f.ctx, tx, f.request(agent, 1)); err != nil {
+				return err
+			}
+			go func() { done <- attempt() }()
+			select {
+			case err := <-done:
+				done <- err
+			case <-time.After(2 * time.Second):
+				t.Errorf("%s by a frozen manager waited for a gate", name)
+			}
+			return nil
+		}))
+		f.code(<-done, domain.CodeForbidden)
+	}
+	f.must(func() error { // but a frozen principal's own freeze is still accepted
+		_, err := f.s.FreezePrincipal(f.ctx, f.op, id, "")
+		return err
+	}())
+	_, err = f.s.FreezePrincipal(f.ctx, agent, id, "")
+	f.code(err, domain.CodeInvalidState)
+}
+
+func TestRequestsNeedATime(t *testing.T) {
+	f := setup(t)
+	a := f.agent(nil)
+	f.policy(a, usd(nil))
+	req := f.request(a, 1)
+	req.Now = time.Time{}
+	for name, call := range map[string]func(tx pgx.Tx) error{
+		"admit":   func(tx pgx.Tx) error { _, err := f.s.Admit(f.ctx, tx, req); return err },
+		"budgets": func(tx pgx.Tx) error { return f.s.LockBudgets(f.ctx, tx, []domain.AdmissionRequest{req}) },
+		"preview": func(tx pgx.Tx) error { _, err := f.s.Preview(f.ctx, tx, req); return err },
+	} {
+		if err := f.tx(call); !errors.Is(err, errNoTime) {
+			t.Errorf("%s without a time: %v", name, err)
 		}
 	}
 }

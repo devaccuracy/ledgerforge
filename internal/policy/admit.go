@@ -14,6 +14,10 @@ import (
 	"github.com/devaccuracy/ledgerforge/v2/internal/store"
 )
 
+// errNoTime is a mistake in the calling package: without one shared time, the calls for one
+// transfer could choose different budget windows.
+var errNoTime = errors.New("policy: AdmissionRequest.Now is required")
+
 func windowKeys(principal, asset string) []usageKey {
 	return []usageKey{{principal, asset, windowHour}, {principal, asset, windowDay}, {principal, asset, windowLifetime}}
 }
@@ -97,16 +101,16 @@ func (s *Service) LockBudgets(ctx context.Context, tx pgx.Tx, reqs []domain.Admi
 		principals = append(principals, req.Actor.Principal.ID)
 	}
 	slices.Sort(principals)
-	fam, err := loadFamily(ctx, tx, ws, true, slices.Compact(principals)...)
+	fam, err := loadFamily(ctx, tx, reqs[0].Actor, true, slices.Compact(principals)...)
 	if err != nil {
 		return err
 	}
 	var b budgetRows
 	for _, req := range reqs {
-		in := evaluation{Operator: req.Actor.Operator, Path: fam.path(req.Actor.Principal.ID), Legs: req.Legs, Now: req.Now}
-		if in.Now.IsZero() {
-			in.Now = store.Now()
+		if req.Now.IsZero() {
+			return errNoTime
 		}
+		in := evaluation{Operator: req.Actor.Operator, Path: fam.path(req.Actor.Principal.ID), Legs: req.Legs, Now: req.Now}
 		b.add(in.chargeKeys(), in.Now)
 	}
 	if len(b.principals) == 0 {
@@ -125,7 +129,7 @@ func (s *Service) Authority(ctx context.Context, tx pgx.Tx, workspaceID, princip
 	if principalID == "" {
 		return domain.Actor{}, domain.Invalid("a principal is required")
 	}
-	fam, err := loadFamily(ctx, tx, workspaceID, true, principalID)
+	fam, err := loadFamily(ctx, tx, domain.Actor{WorkspaceID: workspaceID}, true, principalID)
 	if err != nil {
 		return domain.Actor{}, err
 	}
@@ -145,7 +149,7 @@ func (s *Service) Authority(ctx context.Context, tx pgx.Tx, workspaceID, princip
 func decide(ctx context.Context, q domain.Querier, req domain.AdmissionRequest, lock bool) (evaluation, domain.PolicyOutcome, error) {
 	in := evaluation{Operator: req.Actor.Operator, Legs: req.Legs, Intent: req.Intent, Now: req.Now}
 	if in.Now.IsZero() {
-		in.Now = store.Now()
+		return in, domain.PolicyOutcome{}, errNoTime
 	}
 	if len(req.Legs) == 0 {
 		return in, domain.PolicyOutcome{}, domain.Invalid("a transfer needs at least one leg")
@@ -159,7 +163,7 @@ func decide(ctx context.Context, q domain.Querier, req domain.AdmissionRequest, 
 	if id == "" { // admissions and transfers belong to a principal, so an operator has to name one
 		return in, domain.PolicyOutcome{}, domain.Invalid("moving money needs a principal; an operator must act as a person")
 	}
-	fam, err := loadFamily(ctx, q, ws, lock, id)
+	fam, err := loadFamily(ctx, q, req.Actor, lock, id)
 	if err != nil {
 		return in, domain.PolicyOutcome{}, err
 	}
@@ -399,7 +403,7 @@ func recordDenialTx(ctx context.Context, tx pgx.Tx, req domain.AdmissionRequest,
 
 func (s *Service) CheckSettle(ctx context.Context, tx pgx.Tx, transfer domain.Transfer, actor domain.Actor) error {
 	ws := actor.WorkspaceID
-	fam, err := loadFamily(ctx, tx, ws, true, transfer.InitiatedBy, callerID(actor))
+	fam, err := loadFamily(ctx, tx, actor, true, transfer.InitiatedBy, callerID(actor))
 	if err != nil {
 		return err
 	}
@@ -426,8 +430,8 @@ func (s *Service) CheckSettle(ctx context.Context, tx pgx.Tx, transfer domain.Tr
 }
 
 func (s *Service) CheckRelease(ctx context.Context, tx pgx.Tx, transfer domain.Transfer, actor domain.Actor) error {
-	// Ancestry never changes, so this needs no gate, and a release never waits for a freeze.
-	fam, err := loadFamily(ctx, tx, actor.WorkspaceID, false, transfer.InitiatedBy, callerID(actor))
+	// The gates are for the actor: its release must not outlive the revocation of its key.
+	fam, err := loadFamily(ctx, tx, actor, true, transfer.InitiatedBy, callerID(actor))
 	if err != nil {
 		return err
 	}

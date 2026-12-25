@@ -118,7 +118,7 @@ func (s *Service) GetApproval(ctx context.Context, a domain.Actor, id string) (d
 			return err
 		}
 		if !a.Can(domain.ScopeApprovalsRead) {
-			fam, err := loadFamily(ctx, tx, a.WorkspaceID, false, v.RequestedBy)
+			fam, err := loadFamily(ctx, tx, a, false, v.RequestedBy)
 			if err != nil {
 				return err
 			}
@@ -190,7 +190,7 @@ func (s *Service) decideApproval(ctx context.Context, tx pgx.Tx, a domain.Actor,
 	if v, err = loadApproval(ctx, tx, ws, id, true); err != nil {
 		return none, err
 	}
-	fam, err := loadFamily(ctx, tx, ws, true, v.RequestedBy, callerID(a))
+	fam, err := loadFamily(ctx, tx, a, true, v.RequestedBy, callerID(a))
 	if err != nil {
 		return none, err
 	}

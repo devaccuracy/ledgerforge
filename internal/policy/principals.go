@@ -63,7 +63,7 @@ func (s *Service) CreatePrincipal(ctx context.Context, a domain.Actor, in domain
 		if err := passGates(ctx, tx, a.WorkspaceID, "", in.ParentID, callerID(a)); err != nil {
 			return err
 		}
-		fam, err := loadFamily(ctx, tx, a.WorkspaceID, false, in.ParentID, callerID(a))
+		fam, err := loadFamily(ctx, tx, a, false, in.ParentID, callerID(a))
 		if err != nil {
 			return err
 		}
@@ -137,7 +137,7 @@ func loadReadable(ctx context.Context, q domain.Querier, a domain.Actor, id stri
 	if id == "" {
 		return nil, domain.Invalid("a principal is required")
 	}
-	fam, err := loadFamily(ctx, q, a.WorkspaceID, false, id)
+	fam, err := loadFamily(ctx, q, a, false, id)
 	if err != nil {
 		return nil, err
 	}
@@ -168,6 +168,12 @@ func (s *Service) ListPrincipals(ctx context.Context, a domain.Actor, f domain.P
 	return out, err
 }
 
+// freeManager reports whether agents:manage gives authority over stops set by others. It does not
+// for a caller bound by a policy, which could otherwise lift what was meant to stop it.
+func freeManager(scopes []string, path []node) bool {
+	return covers(scopes, domain.ScopeAgentsManage) && !hasPolicy(path)
+}
+
 // checkLift decides whether a caller may lift, or take over, a freeze or halt set by setter.
 // setterPath is the setter's delegation path, empty for an operator.
 func checkLift(a domain.Actor, caller []node, setter string, setterPath []node) error {
@@ -178,15 +184,15 @@ func checkLift(a domain.Actor, caller []node, setter string, setterPath []node) 
 		return domain.Forbidden("an operator set this, so only an operator can lift it").With("set_by", setter)
 	case setter != a.Principal.ID && containsPrincipal(caller, setter):
 		return domain.Forbidden("your ancestor %s set this, so you cannot lift it", setterLabel(setterPath)).With("set_by", setter)
-	case !a.Can(domain.ScopeAgentsManage) && !containsPrincipal(setterPath, a.Principal.ID):
+	case !freeManager(a.Principal.Scopes, caller) && !containsPrincipal(setterPath, a.Principal.ID):
 		return domain.Forbidden("%s set this, and it is not you or your descendant", setterLabel(setterPath)).With("set_by", setter)
 	}
 	return nil
 }
 
 // outranks reports whether a caller has authority over whoever set a freeze or halt: an operator
-// over everyone, an ancestor over its descendants, and agents:manage over delegates that are not
-// the caller's own ancestors. Two managers do not outrank each other.
+// over everyone, an ancestor over its descendants, and a free manager over anyone who is neither a
+// free manager nor the caller's own ancestor. Two free managers do not outrank each other.
 func outranks(a domain.Actor, caller []node, setter string, setterPath []node) bool {
 	switch {
 	case a.Operator:
@@ -198,7 +204,7 @@ func outranks(a domain.Actor, caller []node, setter string, setterPath []node) b
 	case containsPrincipal(caller, setter):
 		return false
 	}
-	return a.Can(domain.ScopeAgentsManage) && !covers(effectiveScopes(setterPath), domain.ScopeAgentsManage)
+	return freeManager(a.Principal.Scopes, caller) && !freeManager(effectiveScopes(setterPath), setterPath)
 }
 
 // checkTakeOver decides what happens to a second freeze or halt. Repeating one's own changes
@@ -223,7 +229,7 @@ func setterPath(ctx context.Context, q domain.Querier, ws, setter string) ([]nod
 	if setter == "" || setter == operatorID {
 		return nil, nil
 	}
-	fam, err := loadFamily(ctx, q, ws, false, setter)
+	fam, err := loadFamily(ctx, q, domain.Actor{WorkspaceID: ws}, false, setter)
 	return fam.path(setter), err
 }
 
@@ -247,16 +253,20 @@ func (s *Service) FreezePrincipal(ctx context.Context, a domain.Actor, id, reaso
 		return out, err
 	}
 	err := s.write(ctx, a, func(tx pgx.Tx) error {
-		if err := gateManaged(ctx, tx, a, id); err != nil {
+		if id != "" && id == callerID(a) { // anyone may freeze itself, whatever its state and scopes
+			if err := passGates(ctx, tx, a.WorkspaceID, id, id); err != nil {
+				return err
+			}
+		} else if err := gateManaged(ctx, tx, a, id); err != nil {
 			return err
 		}
-		fam, err := loadFamily(ctx, tx, a.WorkspaceID, false, id, callerID(a))
+		fam, err := loadFamily(ctx, tx, a, false, id, callerID(a))
 		if err != nil {
 			return err
 		}
 		path, caller := fam.path(id), fam.path(callerID(a))
 		a := narrowed(a, caller)
-		if id != callerID(a) { // anyone may freeze itself
+		if id != callerID(a) {
 			if err := requireActive(a, caller); err != nil {
 				return err
 			}

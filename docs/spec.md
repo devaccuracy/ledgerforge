@@ -94,11 +94,13 @@ schema in `internal/store/migrations` defines storage. If they disagree, fix the
   creation, and ignored for every principal with an agent on its path.
 - Only an operator can grant `approvals:decide`, or create a key for a principal that holds it.
   People get it through `Act-As`.
+- Only an operator can create keys for a principal with an `external_id`, because its scopes can
+  grow later. For automation, create a service without one and use its key.
 - A caller with a policy on its own path cannot create roots, and cannot create keys, change
   policies or create children outside its own subtree, even with `agents:manage`; otherwise it
   could escape its own limits. It may still freeze others, which only reduces authority.
 - An action of a caller that is being frozen or revoked either finishes before the freeze or
-  revocation returns, or is refused.
+  revocation returns, or is refused. The same holds for revoking a key and the requests that use it.
 - Keys look like `lfk_<26 char id>_<43 char secret>`. Only a SHA-256 hash of the secret is
   stored; it has 256 random bits, so a slow hash adds nothing. Compare in constant time.
   Status, expiry and revocation are read from PostgreSQL on every request. A revoked
@@ -167,6 +169,9 @@ step the ancestor nearest the root is reported:
   and records an event, if the caller has authority over whoever set it: an operator over everyone,
   an ancestor over its descendants, `agents:manage` over a caller without it. Otherwise it fails with
   `invalid_state` (409) and `frozen_by`. Halts work the same way, with `halted_by`.
+- `agents:manage` counts for lifting or taking over a stop only when no policy applies to the caller.
+  A manager bound by a policy can lift only stops set by itself or its descendants, and any manager
+  that is not bound can take over its stops.
 - Halting stops the whole workspace in the same way, for every caller except releases and reads.
 - LedgerForge cannot recall money already sent on an external payment rail.
 

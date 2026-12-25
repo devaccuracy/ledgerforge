@@ -7,7 +7,7 @@
 // Every principal and workspace has a gate: a transaction-level advisory lock. Anything that
 // moves money (LockBudgets, Admit, CheckSettle, DecideApproval) takes the gates of the workspace and of every
 // principal on the paths involved in SHARED mode, and only then reads their rows, also FOR SHARE.
-// Freeze, revoke, halt and policy changes take the one gate they change in EXCLUSIVE mode. Like
+// Freeze, revoke (of a principal or a key), halt and policy changes take the one gate they change in EXCLUSIVE mode. Like
 // everything else that changes authority, they also take the gates of the caller's own path in
 // SHARED mode, so that no action of a caller can outlive its revocation or freeze.
 //
@@ -173,7 +173,11 @@ func (f family) path(id string) []node {
 
 // loadFamily reads principals, their ancestors and all their policies in one statement. With
 // lock it first passes the gates and holds the rows FOR SHARE; see the package comment.
-func loadFamily(ctx context.Context, q domain.Querier, ws string, lock bool, principals ...string) (family, error) {
+//
+// The same statement refuses an actor whose key was revoked or has expired since it was
+// authenticated. RevokeKey takes the owner's gate, so behind the gates the answer is final.
+func loadFamily(ctx context.Context, q domain.Querier, a domain.Actor, lock bool, principals ...string) (family, error) {
+	ws := a.WorkspaceID
 	f := family{nodes: map[string]node{}}
 	principals = slices.DeleteFunc(slices.Clone(principals), func(id string) bool { return id == "" })
 	workspaceLock, rowLock := "", ""
@@ -192,12 +196,14 @@ func loadFamily(ctx context.Context, q domain.Querier, ws string, lock bool, pri
 		return f, err
 	}
 	rows, err := q.Query(ctx, pathCTE+`
-		SELECT `+workspaceColumns+`, `+principalColumns+`, o.version, o.document, COALESCE(o.updated_by, ''), o.updated_at
+		SELECT $3 = '' OR EXISTS (SELECT 1 FROM lf.api_keys k WHERE k.workspace_id = $1 AND k.id = $3 AND k.principal_id = $4
+				AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > clock_timestamp())),
+			`+workspaceColumns+`, `+principalColumns+`, o.version, o.document, COALESCE(o.updated_by, ''), o.updated_at
 		FROM lf.workspaces w
 		JOIN lf.principals p ON p.workspace_id = w.id
 		LEFT JOIN lf.policies o ON o.workspace_id = p.workspace_id AND o.principal_id = p.id
 		WHERE w.id = $1 AND p.id IN (SELECT id FROM path)
-		ORDER BY p.id`+rowLock, ws, principals)
+		ORDER BY p.id`+rowLock, ws, principals, a.KeyID, a.Principal.ID)
 	if err != nil {
 		return f, err
 	}
@@ -205,9 +211,13 @@ func loadFamily(ctx context.Context, q domain.Querier, ws string, lock bool, pri
 	for rows.Next() {
 		var n node
 		var row policyRow
-		fields := slices.Concat(workspaceFields(&f.workspace), principalFields(&n.Principal), row.fields())
+		var keyValid bool
+		fields := slices.Concat([]any{&keyValid}, workspaceFields(&f.workspace), principalFields(&n.Principal), row.fields())
 		if err := rows.Scan(fields...); err != nil {
 			return f, err
+		}
+		if !keyValid {
+			return f, unauthenticated()
 		}
 		if n.Policy, err = row.policy(n.Principal.ID); err != nil {
 			return f, err
@@ -274,7 +284,7 @@ func loadManaged(ctx context.Context, q domain.Querier, a domain.Actor, target s
 	if target == "" {
 		return a, nil, nil, domain.Invalid("a principal is required")
 	}
-	fam, err := loadFamily(ctx, q, a.WorkspaceID, false, target, callerID(a))
+	fam, err := loadFamily(ctx, q, a, false, target, callerID(a))
 	if err != nil {
 		return a, nil, nil, err
 	}
@@ -298,20 +308,11 @@ func requireOwnTree(a domain.Actor, caller, path []node) error {
 
 // gateManaged takes the exclusive gate of a principal, and the caller's own gates in shared
 // mode, so that freezing or revoking the caller waits for this action or prevents it. It checks
-// authority first: a caller without any must not hold up someone else's transfers. The caller of
-// this function checks again after it.
+// the caller first: one that is frozen or has no authority must not hold up someone else's
+// transfers. The caller of this function checks again after it.
 func gateManaged(ctx context.Context, tx pgx.Tx, a domain.Actor, id string) error {
-	if id == "" {
-		return domain.Invalid("a principal is required")
-	}
-	fam, err := loadFamily(ctx, tx, a.WorkspaceID, false, id, callerID(a))
-	if err != nil {
+	if _, _, _, err := loadManaged(ctx, tx, a, id); err != nil {
 		return err
-	}
-	if id != callerID(a) {
-		if err := requireManage(narrowed(a, fam.path(callerID(a))), fam.path(id)); err != nil {
-			return err
-		}
 	}
 	return passGates(ctx, tx, a.WorkspaceID, id, id, callerID(a))
 }

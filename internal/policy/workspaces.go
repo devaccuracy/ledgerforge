@@ -14,7 +14,7 @@ import (
 func (s *Service) GetWorkspace(ctx context.Context, a domain.Actor) (domain.Workspace, error) {
 	var out domain.Workspace
 	err := s.read(ctx, a, func(tx pgx.Tx) error {
-		fam, err := loadFamily(ctx, tx, a.WorkspaceID, false)
+		fam, err := loadFamily(ctx, tx, a, false)
 		out = fam.workspace
 		return err
 	})
@@ -62,28 +62,35 @@ func (s *Service) ResumeWorkspace(ctx context.Context, a domain.Actor) (domain.W
 
 type haltChange func(tx pgx.Tx, a domain.Actor, caller []node, w *domain.Workspace) (changed bool, err error)
 
+// loadHalter loads the workspace and checks that the caller may halt or resume it. The returned
+// actor holds only what the caller holds now.
+func loadHalter(ctx context.Context, q domain.Querier, a domain.Actor) (now domain.Actor, caller []node, w domain.Workspace, err error) {
+	fam, err := loadFamily(ctx, q, a, false, callerID(a))
+	if err != nil {
+		return a, nil, w, err
+	}
+	caller = fam.path(callerID(a))
+	if err := requireActive(a, caller); err != nil {
+		return a, nil, w, err
+	}
+	a = narrowed(a, caller)
+	return a, caller, fam.workspace, a.Require(domain.ScopeAgentsManage)
+}
+
 func (s *Service) changeHalt(ctx context.Context, a domain.Actor, event string, change haltChange) (domain.Workspace, error) {
 	var out domain.Workspace
-	if err := a.Require(domain.ScopeAgentsManage); err != nil {
-		return out, err
-	}
 	err := s.write(ctx, a, func(tx pgx.Tx) error {
+		// Check before the gate, so that a refused caller holds up nobody, and again behind it.
+		if _, _, _, err := loadHalter(ctx, tx, a); err != nil {
+			return err
+		}
 		if err := passGates(ctx, tx, a.WorkspaceID, a.WorkspaceID, callerID(a)); err != nil {
 			return err
 		}
-		fam, err := loadFamily(ctx, tx, a.WorkspaceID, false, callerID(a))
+		a, caller, w, err := loadHalter(ctx, tx, a)
 		if err != nil {
 			return err
 		}
-		caller := fam.path(callerID(a))
-		if err := requireActive(a, caller); err != nil {
-			return err
-		}
-		a := narrowed(a, caller)
-		if err := a.Require(domain.ScopeAgentsManage); err != nil {
-			return err
-		}
-		w := fam.workspace
 		changed, err := change(tx, a, caller, &w)
 		if err != nil {
 			return err
@@ -155,7 +162,7 @@ func (s *Service) Usage(ctx context.Context, operator domain.Actor, workspaceID 
 		return out, domain.Invalid("from must be before to")
 	}
 	err := s.read(ctx, domain.Actor{WorkspaceID: workspaceID, Operator: true}, func(tx pgx.Tx) error {
-		if _, err := loadFamily(ctx, tx, workspaceID, false); err != nil {
+		if _, err := loadFamily(ctx, tx, domain.Actor{WorkspaceID: workspaceID}, false); err != nil {
 			return err
 		}
 		return tx.QueryRow(ctx, `SELECT

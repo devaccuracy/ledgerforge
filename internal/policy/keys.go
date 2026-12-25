@@ -237,6 +237,10 @@ func (s *Service) CreateKey(ctx context.Context, a domain.Actor, principalID str
 				return revokedState(n.Principal.ID)
 			}
 		}
+		if p.ExternalID != "" && !a.Operator {
+			// An operator can widen its scopes later, and a key made now would silently gain them.
+			return domain.Forbidden("%s has an external_id, so only an operator can create its keys; create a service without one and use its key instead", label(p))
+		}
 		// A key is a grant: whoever holds it can use every scope of the principal.
 		// approvals:decide counts even while an ancestor suppresses it, because that can change.
 		scopes := effectiveScopes(path)
@@ -245,9 +249,6 @@ func (s *Service) CreateKey(ctx context.Context, a domain.Actor, principalID str
 		}
 		if err := checkGrant(a, scopes, nil); err != nil {
 			return err
-		}
-		if p.Kind == domain.PrincipalHuman && p.ExternalID != "" && !a.Operator && p.ID != a.Principal.ID {
-			return domain.Forbidden("only an operator or the person can create a key that acts as a person")
 		}
 		k := domain.APIKey{ID: store.NewID(store.PrefixKey), PrincipalID: p.ID, Name: name, ExpiresAt: in.ExpiresAt, CreatedAt: store.Now()}
 		public := credentialPrefix + strings.TrimPrefix(k.ID, store.PrefixKey+"_")
@@ -295,7 +296,8 @@ func (s *Service) RevokeKey(ctx context.Context, a domain.Actor, keyID string) (
 		if err != nil {
 			return err
 		}
-		if err := passGates(ctx, tx, a.WorkspaceID, "", owner, callerID(a)); err != nil {
+		// The exclusive gate waits for requests that already use the key, and stops later ones.
+		if err := gateManaged(ctx, tx, a, owner); err != nil {
 			return err
 		}
 		if _, _, _, err := loadManaged(ctx, tx, a, owner); err != nil {
