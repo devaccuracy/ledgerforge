@@ -80,6 +80,7 @@ func Workspace(t testing.TB, db *store.DB) string {
 // Actor inserts a principal and returns it as an authenticated actor. parent may be nil.
 func Actor(t testing.TB, db *store.DB, ws string, kind domain.PrincipalKind, parent *domain.Actor, scopes ...string) domain.Actor {
 	t.Helper()
+	scopes = append([]string{}, scopes...) // never NULL
 	p := domain.Principal{ID: store.NewID(store.PrefixPrincipal), Kind: kind, Scopes: scopes, Status: domain.PrincipalActive}
 	p.Name, p.RootID = string(kind)+" "+p.ID[len(p.ID)-4:], p.ID
 	var parentID *string

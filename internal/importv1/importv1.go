@@ -68,10 +68,11 @@ type importer struct {
 	account  map[string]string // v1 balance ID -> v2 account ID
 }
 
-// Run imports src into the actor's workspace. actor must be an operator.
+// Run imports src into the actor's workspace. The actor needs a principal, which becomes the
+// initiator of the imported transfers, with ledger and transfer read and write scopes.
 func Run(ctx context.Context, src *pgx.Conn, dst domain.LedgerService, actor domain.Actor, log func(string, ...any)) (Report, error) {
-	if !actor.Operator || actor.WorkspaceID == "" {
-		return Report{}, errors.New("importing needs an operator and a workspace")
+	if actor.Principal.ID == "" || actor.WorkspaceID == "" {
+		return Report{}, errors.New("importing needs a principal and a workspace")
 	}
 	tx, err := src.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {

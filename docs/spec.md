@@ -76,6 +76,8 @@ schema in `internal/store/migrations` defines storage. If they disagree, fix the
   roots or children of anyone. Child scopes must be a subset of the parent's
   (`scope_exceeds_parent`). `*` never includes `agents:manage` or `approvals:decide`.
   A caller cannot grant scopes it does not hold, unless it is an operator.
+- **An agent can never hold `agents:manage` or `approvals:decide`.** Only services and humans can,
+  so no agent can create authority outside its own tree or approve a payment.
 - Keys look like `lfk_<26 char id>_<43 char secret>`. Only a SHA-256 hash of the secret is
   stored; it has 256 random bits, so a slow hash adds nothing. Compare in constant time.
   Status, expiry and revocation are read from PostgreSQL on every request. A revoked
@@ -211,6 +213,9 @@ an operator. It chooses a workspace with `LedgerForge-Workspace: <id>`, and acts
 `LedgerForge-Act-As: <base64url JSON {"id","name","scopes"}>`, which becomes `ActAsHuman`. Both
 headers are rejected with 403 for any other credential. This is how Cloud records which human
 approved a payment.
+
+An operator without `Act-As` can administer a workspace but cannot move money: every transfer and
+capture belongs to a principal, so the audit trail always names one.
 
 ## MCP
 

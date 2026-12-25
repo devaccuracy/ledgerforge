@@ -6,6 +6,7 @@ package system
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -142,6 +143,7 @@ type caller struct {
 	s     *server
 	token string
 	ws    string // operator only
+	actAs string // operator only: base64url JSON of the person it acts for
 }
 
 type response struct {
@@ -189,6 +191,9 @@ func (c caller) do(method, path string, in any) (response, error) {
 	if c.ws != "" {
 		req.Header.Set("LedgerForge-Workspace", c.ws)
 	}
+	if c.actAs != "" {
+		req.Header.Set("LedgerForge-Act-As", c.actAs)
+	}
 	resp, err := c.s.client.Do(req)
 	if err != nil {
 		return response{}, err
@@ -226,7 +231,8 @@ func (c caller) must(method, path string, in any, statuses ...int) response {
 type obj = map[string]any
 
 type world struct {
-	op           caller
+	op           caller // the bare operator, which cannot move money
+	person       caller // the operator acting for a named person
 	ledger       string
 	bank, vendor string
 }
@@ -236,7 +242,13 @@ func newWorld(s *server) world {
 	op := caller{s: s, token: operatorToken}
 	op.ws = op.must("POST", "/v2/operator/workspaces", obj{"name": "system test"}, 201).str("id")
 	op.must("PUT", "/v2/assets/USD", obj{"scale": 2}, 200, 201)
-	w := world{op: op, ledger: op.must("POST", "/v2/ledgers", obj{"name": "main"}, 201).str("id")}
+	person := op
+	raw, err := json.Marshal(obj{"id": "tester", "name": "System Tester", "scopes": []string{"ledger:read", "transfers:read", "transfers:write"}})
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	person.actAs = base64.RawURLEncoding.EncodeToString(raw)
+	w := world{op: op, person: person, ledger: op.must("POST", "/v2/ledgers", obj{"name": "main"}, 201).str("id")}
 	w.bank = w.account("bank", true)
 	w.vendor = w.account("vendor", false)
 	return w
@@ -247,7 +259,7 @@ func (w world) account(name string, unbounded bool) string {
 }
 
 func (w world) fund(account, amount, ref string) {
-	w.op.must("POST", "/v2/transfers", obj{"reference": ref, "source": w.bank, "destination": account, "asset": "USD", "amount": amount}, 201)
+	w.person.must("POST", "/v2/transfers", obj{"reference": ref, "source": w.bank, "destination": account, "asset": "USD", "amount": amount}, 201)
 }
 
 // agent creates an agent with a policy, optionally under a parent, and returns it as a caller.
