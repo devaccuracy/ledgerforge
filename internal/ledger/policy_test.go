@@ -1,6 +1,7 @@
 package ledger_test
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"math/rand/v2"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/devaccuracy/ledgerforge/v2/internal/domain"
 	"github.com/devaccuracy/ledgerforge/v2/internal/ledger"
@@ -188,4 +190,30 @@ func TestConcurrentWithRealPolicy(t *testing.T) {
 			t.Errorf("%s: %v", problem, bad[:min(5, len(bad))])
 		}
 	}
+}
+
+// busySettler fails the way PostgreSQL reports a deadlock.
+type busySettler struct{ *ledger.Service }
+
+func (busySettler) SettleApproved(context.Context, pgx.Tx, domain.Transfer, domain.Actor) (domain.Transfer, error) {
+	return domain.Transfer{}, &pgconn.PgError{Code: "40P01", Message: "deadlock detected"}
+}
+
+func TestDecisionUnderContentionIsUnavailable(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	engine := policy.New(e.db)
+	svc := ledger.New(e.db, engine)
+	engine.UseSettler(busySettler{svc})
+	agent := storetest.Actor(t, e.db, e.ws, domain.PrincipalAgent, nil, domain.ScopeAll)
+	boss := storetest.Actor(t, e.db, e.ws, domain.PrincipalHuman, nil, domain.ScopeApprovalsDecide)
+	e.exec(`INSERT INTO lf.policies (principal_id, workspace_id, version, document, updated_by)
+		VALUES ($1, $2, 1, '{"rules":[{"asset":"USD","approval_above":"1"}]}', 'test')`, agent.Principal.ID, e.ws)
+	waiting, _, err := svc.CreateTransfer(e.ctx, agent, transfer(e.funded(5), e.account("0"), 5))
+	must(t, err)
+	_, err = engine.DecideApproval(e.ctx, boss, waiting.ApprovalID, domain.DecideApproval{Approve: true})
+	if d := wantCode(t, err, domain.CodeUnavailable); d.Status != 503 {
+		t.Errorf("status %d, want 503", d.Status)
+	}
+	wantStatus(t, e.get(waiting.ID), domain.StatusAwaitingApproval)
 }

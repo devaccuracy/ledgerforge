@@ -127,7 +127,7 @@ func (s *Service) CreateWorkspace(ctx context.Context, operator domain.Actor, na
 		return err
 	})
 	if err != nil {
-		return out, clientError(err)
+		return out, store.ClientError(err)
 	}
 	return w, nil
 }
@@ -149,7 +149,7 @@ func (s *Service) ListWorkspaces(ctx context.Context, operator domain.Actor, o d
 		out = page(list, size, func(w domain.Workspace) string { return w.ID })
 		return err
 	})
-	return out, clientError(err)
+	return out, store.ClientError(err)
 }
 
 // Usage counts what was created in the period. An agent is active if it asked to move money.

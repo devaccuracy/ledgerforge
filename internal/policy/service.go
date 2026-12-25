@@ -34,7 +34,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/devaccuracy/ledgerforge/v2/internal/domain"
 	"github.com/devaccuracy/ledgerforge/v2/internal/store"
@@ -70,23 +69,14 @@ func (s *Service) write(ctx context.Context, a domain.Actor, fn func(pgx.Tx) err
 	if a.WorkspaceID == "" {
 		return domain.Invalid("a workspace is required")
 	}
-	return clientError(s.db.InWorkspace(ctx, a.WorkspaceID, fn))
+	return store.ClientError(s.db.InWorkspace(ctx, a.WorkspaceID, fn))
 }
 
 func (s *Service) read(ctx context.Context, a domain.Actor, fn func(pgx.Tx) error) error {
 	if a.WorkspaceID == "" {
 		return domain.Invalid("a workspace is required")
 	}
-	return clientError(s.db.ReadWorkspace(ctx, a.WorkspaceID, fn))
-}
-
-// clientError turns text PostgreSQL cannot store, such as a NUL byte, into a client error.
-func clientError(err error) error {
-	var pg *pgconn.PgError
-	if errors.As(err, &pg) && (pg.Code == "22021" || pg.Code == "22P05") {
-		return domain.Invalid("the request contains characters that cannot be stored")
-	}
-	return err
+	return store.ClientError(s.db.ReadWorkspace(ctx, a.WorkspaceID, fn))
 }
 
 // actorID names the actor in events. An operator is always "operator", so that a freeze it sets

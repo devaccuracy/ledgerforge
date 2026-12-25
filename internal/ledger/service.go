@@ -5,7 +5,6 @@ package ledger
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -36,26 +35,11 @@ func New(db *store.DB, admitter domain.Admitter) *Service {
 }
 
 func (s *Service) write(ctx context.Context, workspaceID string, fn func(pgx.Tx) error) error {
-	return clientError(s.db.InWorkspace(ctx, workspaceID, fn))
+	return store.ClientError(s.db.InWorkspace(ctx, workspaceID, fn))
 }
 
 func (s *Service) read(ctx context.Context, workspaceID string, fn func(pgx.Tx) error) error {
-	return clientError(s.db.ReadWorkspace(ctx, workspaceID, fn))
-}
-
-// clientError translates the database errors any request can meet: text PostgreSQL cannot store
-// (NUL characters, invalid UTF-8), and contention that outlasted every retry.
-func clientError(err error) error {
-	if store.IsRetryable(err) {
-		busy := domain.E(http.StatusServiceUnavailable, domain.CodeUnavailable,
-			"the ledger is busy and nothing was changed; it is safe to repeat the request with the same reference")
-		return fmt.Errorf("%w: %w", busy, err)
-	}
-	var pg *pgconn.PgError
-	if errors.As(err, &pg) && (pg.Code == "22021" || pg.Code == "22P05") {
-		return domain.Invalid("text must be valid UTF-8 without NUL characters")
-	}
-	return err
+	return store.ClientError(s.db.ReadWorkspace(ctx, workspaceID, fn))
 }
 
 // queue is a transaction whose Exec calls wait for flush, which sends them all in one round

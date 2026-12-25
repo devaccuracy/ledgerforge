@@ -146,7 +146,7 @@ func (s *Service) ActAsHuman(ctx context.Context, operator domain.Actor, externa
 		return tx.QueryRow(ctx, find, operator.WorkspaceID, externalID).Scan(principalFields(&p)...)
 	})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return actor, clientError(err)
+		return actor, store.ClientError(err)
 	}
 	if err != nil || p.Name != name || !slices.Equal(p.Scopes, scopes) {
 		err = s.write(ctx, operator, func(tx pgx.Tx) error {
