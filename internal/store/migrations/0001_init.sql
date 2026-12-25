@@ -177,6 +177,17 @@ CREATE TABLE lf.transfer_legs (
 CREATE INDEX legs_by_source ON lf.transfer_legs (workspace_id, source_account_id, transfer_id DESC);
 CREATE INDEX legs_by_destination ON lf.transfer_legs (workspace_id, destination_account_id, transfer_id DESC);
 
+-- One row per capture that carried a reference, so a retried partial capture is recognised.
+CREATE TABLE lf.captures (
+    workspace_id text NOT NULL,
+    transfer_id  text NOT NULL,
+    reference    text NOT NULL CHECK (length(reference) BETWEEN 1 AND 200),
+    fingerprint  bytea NOT NULL,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (transfer_id, reference),
+    FOREIGN KEY (workspace_id, transfer_id) REFERENCES lf.transfers(workspace_id, id)
+);
+
 -- Append-only. Each row changes exactly one account counter by amount.
 -- Replaying SUM(amount) per account, bucket and side must equal the stored counters.
 -- Negative amounts exist only in the 'held' bucket (capture or release of a hold).
@@ -337,6 +348,8 @@ BEGIN
         USING ERRCODE = 'integrity_constraint_violation';
 END $$;
 CREATE TRIGGER entries_append_only BEFORE UPDATE OR DELETE ON lf.entries
+    FOR EACH ROW EXECUTE FUNCTION lf.forbid_change();
+CREATE TRIGGER captures_append_only BEFORE UPDATE OR DELETE ON lf.captures
     FOR EACH ROW EXECUTE FUNCTION lf.forbid_change();
 CREATE TRIGGER checkpoints_append_only BEFORE UPDATE OR DELETE ON lf.checkpoints
     FOR EACH ROW EXECUTE FUNCTION lf.forbid_change();

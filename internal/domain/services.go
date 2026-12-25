@@ -70,6 +70,9 @@ type LegAmount struct {
 // CaptureTransfer posts some or all of a hold. No legs means everything still held.
 // Whatever is not captured is released, unless KeepOpen is true.
 type CaptureTransfer struct {
+	// Reference identifies this capture, so repeating it cannot capture twice. It is unique
+	// per transfer and required with KeepOpen, because only then can a second capture succeed.
+	Reference string `json:"reference"`
 	Legs     []LegAmount `json:"legs"`
 	KeepOpen bool        `json:"keep_open"`
 }

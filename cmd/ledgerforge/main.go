@@ -34,6 +34,8 @@ Usage: ledgerforge <command> [flags]
                               (exit 0 clean, 1 findings, 2 could not run, 3 pending only)
   audit export                print checkpoints (to keep as an anchor) or events
   receipt verify <file>       check receipts offline
+  import-v1                   copy a LedgerForge v1 database into a workspace
+  demo                        fill a workspace with a fictional company
   version                     print the version
 
 Run a command with -h for its flags. Configuration comes from LF_* environment variables.
@@ -107,6 +109,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 		"serve": a.serve, "worker": a.worker, "migrate": a.migrate, "verify": a.verify, "version": a.version,
 		"workspace create": a.workspaceCreate, "agent create": a.agentCreate,
 		"audit export": a.auditExport, "receipt verify": a.receiptVerify,
+		"import-v1": a.importV1, "demo": a.demo,
 	}
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		fmt.Fprint(a.stdout, usage)

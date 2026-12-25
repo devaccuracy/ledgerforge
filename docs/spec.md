@@ -57,7 +57,9 @@ schema in `internal/store/migrations` defines storage. If they disagree, fix the
   transfer, and both callers get it.
 - **Capture** may be partial. The remainder is released unless `keep_open`. A final capture of
   any amount ends as `posted`; `legs[].captured` holds the true amounts. Over-capturing gives
-  `capture_exceeds_hold` (422).
+  `capture_exceeds_hold` (422). A capture with `keep_open` must carry a `reference`, unique per
+  transfer. Repeating it returns the transfer as it is now without capturing again; different
+  legs under the same reference give `reference_conflict` (409).
 - **Reversal** is a new transfer with source and destination swapped, linked by `reverses_id`,
   and is subject to the caller's policy. The total reversed per leg cannot exceed what was
   captured (`reversal_exceeds_posted`, 422). Reversals cannot be reversed. A reversal may take
