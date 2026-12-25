@@ -290,3 +290,36 @@ func TestParseSignerDoesNotEchoTheKey(t *testing.T) {
 		}
 	}
 }
+
+// Two readers of one file must see the same receipt, or a forged event could be shown next to
+// a genuine one that verifies.
+func TestAmbiguousKeysAreRefused(t *testing.T) {
+	s := testSigner(t)
+	dup := `{"a":1,"a":2,"A":3}` // allowed inside the payload, which is hashed as it is
+	events, hashes, cp := chain(t, s, 1, []string{dup, dup, dup})
+	good, err := json.Marshal(NewReceipt(events[0], []byte(dup), hashes, 0, cp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseReceipt(good); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][2]string{
+		{`{"version"`, `{"Event":{},"version"`},
+		{`{"version"`, `{"event":{},"version"`},
+		{`{"version"`, `{"\u0065vent":{},"version"`},
+		{`"actor_id"`, `"Actor_id"`},
+		{`"actor_id"`, `"actor_id":"forged","actor_id"`},
+		{`"side"`, `"side":"left","side"`},
+		{`"to_seq"`, `"to_ſeq"`},
+		{`"to_seq"`, `"to_seq":9,"to_seq"`},
+	} {
+		bad := bytes.Replace(good, []byte(c[0]), []byte(c[1]), 1)
+		if bytes.Equal(bad, good) {
+			t.Fatalf("%s is not in the receipt", c[0])
+		}
+		if _, err := ParseReceipt(bad); err == nil {
+			t.Errorf("%s was accepted", c[1])
+		}
+	}
+}
