@@ -122,3 +122,13 @@ func TestGuessesDoNotLockOutWorkingKeys(t *testing.T) {
 	f.wantError(f.from("192.0.2.1:1", "all"), 401, domain.CodeUnauthenticated) // revoked: works no more, and is a stranger from now on
 	f.wantError(f.from("192.0.2.1:1", "all"), 429, domain.CodeRateLimited)
 }
+
+func TestBusyVerificationSaysWhenToRetry(t *testing.T) {
+	f := newFixture(t)
+	f.fake.Errors["Verify"] = domain.E(http.StatusTooManyRequests, domain.CodeRateLimited, "busy").With("retry_after_seconds", 10)
+	w := f.do("POST", "/v2/audit/verify", "all", "")
+	f.wantError(w, 429, domain.CodeRateLimited)
+	if got := w.Header().Get("Retry-After"); got != "10" {
+		t.Errorf("Retry-After = %q", got)
+	}
+}

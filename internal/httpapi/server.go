@@ -210,7 +210,6 @@ func charge(w http.ResponseWriter, l *limiter, key string) error {
 		return nil
 	}
 	seconds := int(math.Ceil(wait.Seconds()))
-	w.Header().Set("Retry-After", strconv.Itoa(max(1, seconds)))
 	return domain.E(http.StatusTooManyRequests, domain.CodeRateLimited, "too many requests; wait and try again").
 		With("retry_after_seconds", max(1, seconds))
 }
@@ -317,6 +316,9 @@ func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 func (s *server) sendError(w http.ResponseWriter, info *requestInfo, e *domain.Error) {
 	if e.Status == http.StatusUnauthorized {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="ledgerforge"`)
+	}
+	if wait, ok := e.Details["retry_after_seconds"].(int); ok && e.Status == http.StatusTooManyRequests {
+		w.Header().Set("Retry-After", strconv.Itoa(wait))
 	}
 	body := errorBody{Code: e.Code, Message: e.Message, Details: e.Details, RequestID: info.id}
 	if body.Details == nil {
