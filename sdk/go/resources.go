@@ -28,7 +28,7 @@ func (s *Transfers) Hold(ctx context.Context, in CreateTransfer) (Transfer, erro
 
 func (s *Transfers) Preview(ctx context.Context, in CreateTransfer) (Preview, error) {
 	var out Preview
-	_, err := s.c.send(ctx, http.MethodPost, path("transfers", "preview"), nil, in, &out, true)
+	_, err := s.c.send(ctx, http.MethodPost, path("transfers", "preview"), nil, in, &out, read, "would_succeed")
 	return out, err
 }
 
@@ -36,7 +36,11 @@ func (s *Transfers) Preview(ctx context.Context, in CreateTransfer) (Preview, er
 // pay twice.
 func (s *Transfers) Capture(ctx context.Context, id string, in CaptureTransfer) (Transfer, error) {
 	var out Transfer
-	_, err := s.c.send(ctx, http.MethodPost, path("transfers", id, "capture"), nil, in, &out, in.Reference != "")
+	rep := never
+	if in.Reference != "" {
+		rep = capture
+	}
+	_, err := s.c.send(ctx, http.MethodPost, path("transfers", id, "capture"), nil, in, &out, rep, "id")
 	return out, err
 }
 
@@ -63,7 +67,7 @@ func (f TransferFilter) query() url.Values {
 }
 
 func (s *Transfers) List(ctx context.Context, f TransferFilter) (Page[Transfer], error) {
-	return get[Page[Transfer]](ctx, s.c, path("transfers"), f.query())
+	return getPage[Transfer](ctx, s.c, path("transfers"), f.query())
 }
 
 func (s *Transfers) All(ctx context.Context, f TransferFilter) iter.Seq2[Transfer, error] {
@@ -72,7 +76,7 @@ func (s *Transfers) All(ctx context.Context, f TransferFilter) iter.Seq2[Transfe
 
 func (s *Transfers) make(ctx context.Context, path string, in any) (Transfer, error) {
 	var out Transfer
-	header, err := s.c.send(ctx, http.MethodPost, path, nil, in, &out, true)
+	header, err := s.c.send(ctx, http.MethodPost, path, nil, in, &out, transfer, "id")
 	out.Replayed = err == nil && header.Get("Idempotent-Replayed") == "true"
 	return out, err
 }
@@ -89,17 +93,17 @@ func (s *Accounts) Get(ctx context.Context, account string) (Account, error) {
 }
 
 func (s *Accounts) Update(ctx context.Context, account string, in UpdateAccount) (Account, error) {
-	return call[Account](ctx, s.c, http.MethodPatch, path("accounts", account), nil, in)
+	return call[Account](ctx, s.c, http.MethodPatch, path("accounts", account), nil, in, never, "id")
 }
 
 // Balances returns the live balances, with holds.
 func (s *Accounts) Balances(ctx context.Context, account string) (Balances, error) {
-	return get[Balances](ctx, s.c, path("accounts", account, "balances"), nil)
+	return getWith[Balances](ctx, s.c, path("accounts", account, "balances"), nil, "balance")
 }
 
 // BalancesAt returns the posted balances at a past time, without holds.
 func (s *Accounts) BalancesAt(ctx context.Context, account string, at time.Time) (Balances, error) {
-	return get[Balances](ctx, s.c, path("accounts", account, "balances"), url.Values{"at": {at.UTC().Format(time.RFC3339Nano)}})
+	return getWith[Balances](ctx, s.c, path("accounts", account, "balances"), url.Values{"at": {at.UTC().Format(time.RFC3339Nano)}}, "balance")
 }
 
 func (f AccountFilter) query() url.Values {
@@ -107,7 +111,7 @@ func (f AccountFilter) query() url.Values {
 }
 
 func (s *Accounts) List(ctx context.Context, f AccountFilter) (Page[Account], error) {
-	return get[Page[Account]](ctx, s.c, path("accounts"), f.query())
+	return getPage[Account](ctx, s.c, path("accounts"), f.query())
 }
 
 func (s *Accounts) All(ctx context.Context, f AccountFilter) iter.Seq2[Account, error] {
@@ -115,7 +119,7 @@ func (s *Accounts) All(ctx context.Context, f AccountFilter) iter.Seq2[Account, 
 }
 
 func (s *Accounts) ListEntries(ctx context.Context, account string, p ListParams) (Page[Entry], error) {
-	return get[Page[Entry]](ctx, s.c, path("accounts", account, "entries"), p.query())
+	return getPage[Entry](ctx, s.c, path("accounts", account, "entries"), p.query())
 }
 
 func (s *Accounts) AllEntries(ctx context.Context, account string, p ListParams) iter.Seq2[Entry, error] {
@@ -133,7 +137,7 @@ func (s *Ledgers) Get(ctx context.Context, id string) (Ledger, error) {
 }
 
 func (s *Ledgers) List(ctx context.Context, p ListParams) (Page[Ledger], error) {
-	return get[Page[Ledger]](ctx, s.c, path("ledgers"), p.query())
+	return getPage[Ledger](ctx, s.c, path("ledgers"), p.query())
 }
 
 func (s *Ledgers) All(ctx context.Context, p ListParams) iter.Seq2[Ledger, error] {
@@ -156,7 +160,7 @@ func (f AgentFilter) query() url.Values {
 }
 
 func (s *Agents) List(ctx context.Context, f AgentFilter) (Page[Principal], error) {
-	return get[Page[Principal]](ctx, s.c, path("agents"), f.query())
+	return getPage[Principal](ctx, s.c, path("agents"), f.query())
 }
 
 func (s *Agents) All(ctx context.Context, f AgentFilter) iter.Seq2[Principal, error] {
@@ -185,35 +189,35 @@ func (s *Keys) Create(ctx context.Context, agentID string, in CreateKey) (APIKey
 }
 
 func (s *Keys) List(ctx context.Context, agentID string) ([]APIKey, error) {
-	p, err := get[Page[APIKey]](ctx, s.c, path("agents", agentID, "keys"), nil)
+	p, err := getPage[APIKey](ctx, s.c, path("agents", agentID, "keys"), nil)
 	return p.Data, err
 }
 
 func (s *Keys) Revoke(ctx context.Context, keyID string) (APIKey, error) {
-	return call[APIKey](ctx, s.c, http.MethodDelete, path("keys", keyID), nil, nil)
+	return call[APIKey](ctx, s.c, http.MethodDelete, path("keys", keyID), nil, nil, never, "id")
 }
 
 type Policies struct{ c *Client }
 
 func (s *Policies) Get(ctx context.Context, agentID string) (Policy, error) {
-	return get[Policy](ctx, s.c, path("agents", agentID, "policy"), nil)
+	return getWith[Policy](ctx, s.c, path("agents", agentID, "policy"), nil, "principal_id")
 }
 
 func (s *Policies) Put(ctx context.Context, agentID string, doc PolicyDocument) (Policy, error) {
 	if doc.Rules == nil {
 		doc.Rules = []Rule{}
 	}
-	return call[Policy](ctx, s.c, http.MethodPut, path("agents", agentID, "policy"), nil, doc)
+	return call[Policy](ctx, s.c, http.MethodPut, path("agents", agentID, "policy"), nil, doc, never, "principal_id")
 }
 
 func (s *Policies) Delete(ctx context.Context, agentID string) error {
-	_, err := s.c.send(ctx, http.MethodDelete, path("agents", agentID, "policy"), nil, nil, nil, false)
+	_, err := s.c.send(ctx, http.MethodDelete, path("agents", agentID, "policy"), nil, nil, nil, never, "")
 	return err
 }
 
 // Effective returns what the agent may really do after its ancestors' policies, with budgets.
 func (s *Policies) Effective(ctx context.Context, agentID string) (EffectivePolicy, error) {
-	return get[EffectivePolicy](ctx, s.c, path("agents", agentID, "effective-policy"), nil)
+	return getWith[EffectivePolicy](ctx, s.c, path("agents", agentID, "effective-policy"), nil, "principal_id")
 }
 
 type Approvals struct{ c *Client }
@@ -227,7 +231,7 @@ func (f ApprovalFilter) query() url.Values {
 }
 
 func (s *Approvals) List(ctx context.Context, f ApprovalFilter) (Page[Approval], error) {
-	return get[Page[Approval]](ctx, s.c, path("approvals"), f.query())
+	return getPage[Approval](ctx, s.c, path("approvals"), f.query())
 }
 
 func (s *Approvals) All(ctx context.Context, f ApprovalFilter) iter.Seq2[Approval, error] {
@@ -249,7 +253,7 @@ func (f EventFilter) query() url.Values {
 }
 
 func (s *Events) List(ctx context.Context, f EventFilter) (Page[Event], error) {
-	return get[Page[Event]](ctx, s.c, path("events"), f.query())
+	return getPage[Event](ctx, s.c, path("events"), f.query())
 }
 
 func (s *Events) All(ctx context.Context, f EventFilter) iter.Seq2[Event, error] {
@@ -261,6 +265,6 @@ type Receipts struct{ c *Client }
 // ForTransfer fails with code "invalid_state" until every event of the transfer is sealed,
 // which usually takes seconds.
 func (s *Receipts) ForTransfer(ctx context.Context, transferID string) ([]Receipt, error) {
-	p, err := get[Page[Receipt]](ctx, s.c, path("transfers", transferID, "receipts"), nil)
+	p, err := getPage[Receipt](ctx, s.c, path("transfers", transferID, "receipts"), nil)
 	return p.Data, err
 }

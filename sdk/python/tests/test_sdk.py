@@ -3,6 +3,8 @@ import hashlib
 import hmac
 import json
 import threading
+import time
+import traceback
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,7 +14,7 @@ from ledgerforge import (
     _ed25519, from_minor_units, to_minor_units, verify_checkpoint, verify_receipt, verify_webhook,
 )
 
-PAGE = (200, {"data": [], "next_cursor": ""}, {})
+ANY = (200, {"id": "x", "principal_id": "x", "workspace_id": "x", "balance": "0", "would_succeed": True, "data": [], "next_cursor": ""}, {})
 
 
 class Stub(BaseHTTPRequestHandler):
@@ -22,9 +24,15 @@ class Stub(BaseHTTPRequestHandler):
     def handle_any(self):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         Stub.requests.append((f"{self.command} {self.path}", json.loads(body) if body else None, self.headers["Authorization"]))
-        status, reply, headers = Stub.replies.pop(0) if Stub.replies else PAGE
-        if status == 0:
+        status, reply, headers = Stub.replies.pop(0) if Stub.replies else ANY
+        if status <= 0:
             self.close_connection = True
+            try:
+                for _ in range(-status):  # drips a header, one byte at a time
+                    self.wfile.write(b"H")
+                    time.sleep(0.05)
+            except OSError:
+                pass
             return
         data = b"" if reply is None else reply.encode() if isinstance(reply, str) else json.dumps(reply).encode()
         self.send_response(status)
@@ -151,6 +159,88 @@ class ClientTest(unittest.TestCase):
         self.lf.me()
         self.assertEqual(self.waits, [7])
 
+    def test_a_lost_answer_is_never_reported_as_a_refusal(self):
+        lf, pay = self.lf, {"reference": "r"}
+        for first in [(0, None, {}), refusal(502, "unavailable"), (502, "<html>", {}), (200, "", {})]:
+            for status, code in [(429, "rate_limited"), (401, "unauthenticated"), (403, "policy_frozen"), (500, "internal")]:
+                with self.subTest(first=first, code=code):
+                    Stub.replies = [first] + [refusal(status, code)] * 3
+                    with self.assertRaises(LedgerForgeError) as caught:
+                        lf.transfers.create(pay)
+                    e = caught.exception
+                    self.assertEqual((e.code, e.outcome_unknown, e.is_policy_refusal), (code, True, False))
+                    self.assertIn("same reference", str(e))
+        for call in (lambda: lf.transfers.release("t"), lambda: lf.transfers.capture("t"), lambda: lf.keys.create("p", {"name": "k"})):
+            Stub.replies = [(0, None, {})]
+            with self.assertRaises(ConnectionFailed) as lost:
+                call()
+            self.assertTrue(lost.exception.outcome_unknown)
+            self.assertIn("current state", str(lost.exception))
+        Stub.replies = [refusal(403, "policy_frozen")]
+        with self.assertRaises(LedgerForgeError) as caught:
+            lf.transfers.create(pay)
+        self.assertEqual((caught.exception.outcome_unknown, caught.exception.is_policy_refusal), (False, True))
+        for call in (lf.me, lambda: lf.transfers.preview(pay)):
+            Stub.replies = [(0, None, {})] * 3
+            with self.assertRaises(ConnectionFailed) as lost:
+                call()
+            self.assertFalse(lost.exception.outcome_unknown)
+
+    def test_an_answer_without_the_resource_is_not_a_success(self):
+        lf = self.lf
+        for body in ["", "null", "[]", "{}", '{"id":""}', '{"id":5}', "<html>", '"x"']:
+            with self.subTest(body):
+                Stub.replies = [(200, body, {})] * 3
+                with self.assertRaises(ConnectionFailed) as caught:
+                    lf.transfers.create({"reference": "r"})
+                self.assertTrue(caught.exception.outcome_unknown)
+                for call in (lf.transfers.list, lf.me, lambda: lf.keys.list("p"), lambda: lf.accounts.balances("a"), lambda: lf.transfers.preview({"reference": "r"})):
+                    Stub.replies = [(200, body, {})] * 3
+                    self.assertRaises(ConnectionFailed, call)
+        Stub.replies = [(200, "<html>", {})]
+        self.assertRaises(ConnectionFailed, lf.policies.delete, "p")
+
+    def test_options_are_checked(self):
+        for options in ({"max_retries": -1}, {"max_retries": None}, {"max_retries": 1.5}, {"max_retries": True}, {"timeout": 0}, {"timeout": None},
+                        {"timeout": float("nan")}, {"timeout": float("inf")}, {"deadline": 0}, {"deadline": None}):
+            with self.subTest(options):
+                self.assertRaises(ValueError, LedgerForge, "http://localhost", "k", **options)
+        for key in ("SECRET\n", "SEC\nRET", "SECRET\u200b", "SEC RET", "", None):
+            with self.assertRaises(ValueError) as caught:
+                LedgerForge("http://localhost", key)
+            self.assertNotIn("SEC", "".join(traceback.format_exception_only(caught.exception)))
+        for url in ("http://example.com", "http://127.evil.com", "http://localhost.evil.com", "http://user:pw@localhost", "ftp://localhost", "x", "", "http://",
+                    "https://example.com?a=1", "https://example.com#a", "http://localhost\\@evil.com", "http://localhost:x"):
+            with self.subTest(url):
+                self.assertRaises(ValueError, LedgerForge, url, "k")
+        for url in ("https://example.com", "https://example.com/ledger/", "http://localhost:1", "http://127.0.0.2:1", "http://[::1]:1"):
+            LedgerForge(url, "k")
+        LedgerForge("http://ledgerforge:8420", "k", allow_insecure_http=True)
+
+    def test_timeout_and_deadline_limit_the_whole_call(self):
+        url = f"http://127.0.0.1:{self.server.server_port}"
+        for options in ({"timeout": 0.2, "max_retries": 0}, {"timeout": 0.2, "max_retries": 9, "deadline": 0.5}):
+            Stub.requests, Stub.replies = [], [(-40, None, {})] * 10
+            start = time.monotonic()
+            with self.assertRaises(ConnectionFailed) as caught:
+                LedgerForge(url, "k", **options).transfers.create({"reference": "r"})
+            self.assertLess(time.monotonic() - start, 1)
+            self.assertTrue(caught.exception.outcome_unknown)
+        status, body, _ = refusal(429, "rate_limited")
+        Stub.replies = [(status, body, {"Retry-After": "30"})]
+        start = time.monotonic()
+        self.assertRaises(LedgerForgeError, self.lf.with_options(deadline=0.5).me)
+        self.assertLess(time.monotonic() - start, 1)
+
+    def test_a_repeated_cursor_stops_iteration(self):
+        for cursors in (["a", "a"], ["a", "b", "a"]):
+            Stub.replies = [(200, {"data": [{"id": 1}], "next_cursor": c}, {}) for c in cursors]
+            seen = []
+            with self.assertRaisesRegex(ConnectionFailed, "repeated a cursor"):
+                for item in self.lf.transfers.each():
+                    seen.append(item)
+            self.assertEqual(len(seen), len(cursors))
+
     def test_redirects_are_not_followed(self):
         Stub.replies = [(302, None, {"Location": "/v2/elsewhere"})]
         self.assertRaises(LedgerForgeError, self.lf.me)
@@ -208,7 +298,7 @@ class ReceiptTest(unittest.TestCase):
         checked = 0
         for tree in self.v["merkle"]:
             for i, path in enumerate(tree["paths"]):
-                event = dict(self.v["events"][i])
+                event = {k: v for k, v in self.v["events"][i].items() if k != "message_hex"}
                 payload = event.pop("payload")
                 workspace = event.pop("workspace_id")
                 hashes = tree["event_hashes"]
@@ -225,6 +315,13 @@ class ReceiptTest(unittest.TestCase):
 
     def test_changes_are_found(self):
         zero = "0" * 64
+        for path in ([], ["event"], ["proof", 0], ["checkpoint"]):
+            r = copy.deepcopy(self.v["receipt"])
+            target = r
+            for step in path:
+                target = target[step]
+            target["amount"] = "1"
+            self.assertRaises(ReceiptError, verify_receipt, r, self.keys)
         for where, key, value in [
             ("", "version", "v2"), ("", "workspace_id", "wsp_x"), ("", "event_payload", "x"), ("", "event_payload", "NaN"), ("", "proof", None), ("", "proof", [1]),
             ("event", "id", "x"), ("event", "type", "transfer.held"), ("event", "actor_id", None), ("event", "actor_id", "\ud800"), ("event", "seq", 4), ("event", "seq", 99),

@@ -89,7 +89,8 @@ export interface TransferFilter extends ListParams {
   status?: TransferStatus; account_id?: string; initiated_by?: string; search?: string; since?: Time; until?: Time;
 }
 export type Decision = "allowed" | "approval_required" | "denied";
-export interface PolicyOutcome { decision: Decision; code?: ErrorCode; message?: string; details?: Record<string, unknown> }
+/** `not_evaluated`: the preview failed before policy was consulted. `code` is "approval_required" with that decision. */
+export interface PolicyOutcome { decision: Decision | "not_evaluated"; code?: ErrorCode | "approval_required"; message?: string; details?: Record<string, unknown> }
 export interface AccountEffect { account_id: string; asset: string; before: Balances; after: Balances }
 export interface Preview {
   would_succeed: boolean; status?: TransferStatus;

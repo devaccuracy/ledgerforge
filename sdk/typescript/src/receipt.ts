@@ -37,6 +37,11 @@ function encode(...fields: (string | Bytes)[]): Bytes {
   }));
 }
 
+/** Nothing vouches for other fields, so a receipt that has them could mislead its reader. */
+function only(name: string, o: object, ...allowed: string[]): void {
+  if (Object.keys(o).some((k) => !allowed.includes(k))) throw new ReceiptError(`${name} has an unknown field`);
+}
+
 /** Same JSON value, including the order of members, as JSON.parse sees it. */
 function same(a: unknown, b: unknown): boolean {
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return Object.is(a, b);
@@ -87,6 +92,10 @@ export async function verifyReceipt(r: Receipt, trustedKeys: readonly string[]):
   const ev = r?.event, cp = r?.checkpoint;
   if (r?.version !== "ledgerforge.receipt.v1") throw new ReceiptError("unsupported receipt version");
   if (!ev || !cp || !Array.isArray(r.proof)) throw new ReceiptError("the receipt is incomplete");
+  only("the receipt", r, "version", "workspace_id", "event", "event_payload", "proof", "checkpoint");
+  only("the event", ev, "id", "type", "subject_type", "subject_id", "actor_id", "payload", "occurred_at", "seq", "prev_hash", "hash");
+  only("the checkpoint", cp, "workspace_id", "from_seq", "to_seq", "merkle_root", "head_hash", "key_id", "signature", "created_at");
+  for (const step of r.proof) only("a proof step", step ?? {}, "side", "hash");
   if (!r.workspace_id || r.workspace_id !== cp.workspace_id) throw new ReceiptError("the receipt and its checkpoint name different workspaces");
   const seq = integer("seq", ev.seq), from = integer("from_seq", cp.from_seq), to = integer("to_seq", cp.to_seq);
   if (seq < from || seq > to) throw new ReceiptError("the event is outside the checkpoint's range");

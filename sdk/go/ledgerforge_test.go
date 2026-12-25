@@ -44,7 +44,7 @@ func newStub(t *testing.T) *stub {
 			t.Errorf("authorization %q", r.Header.Get("Authorization"))
 		}
 		s.requests = append(s.requests, strings.TrimSpace(r.Method+" "+r.URL.RequestURI()+" "+string(body)))
-		next := reply{200, `{"data":[],"next_cursor":""}`, nil}
+		next := reply{200, `{"id":"x","principal_id":"x","workspace_id":"x","balance":"0","would_succeed":true,"data":[],"next_cursor":""}`, nil}
 		if len(s.replies) > 0 {
 			next, s.replies = s.replies[0], s.replies[1:]
 		}
@@ -230,6 +230,179 @@ func TestRetriesOnlyWhereItIsSafe(t *testing.T) {
 	cancel()
 	if _, err := s.Me(cancelled); !errors.Is(err, context.Canceled) {
 		t.Errorf("cancelled: %v", err)
+	}
+}
+
+func TestLostAnswersAreNotRefusals(t *testing.T) {
+	s, ctx := newStub(t), context.Background()
+	create := func() error { _, err := s.Transfers.Create(ctx, CreateTransfer{Reference: "r"}); return err }
+	for _, first := range []reply{{}, refusal(502, "unavailable"), {502, "<html>", nil}, {200, "", nil}} {
+		for _, last := range []reply{refusal(429, "rate_limited"), refusal(401, "unauthenticated"), refusal(403, "policy_frozen"), refusal(500, "internal")} {
+			s.reset(first, last, last, last)
+			err := create()
+			var e *Error
+			if !errors.As(err, &e) || e.Status != last.status || !e.OutcomeUnknown || !OutcomeUnknown(err) || e.PolicyRefusal() || !strings.Contains(err.Error(), "same reference") {
+				t.Errorf("%d then %d: %v", first.status, last.status, err)
+			}
+		}
+	}
+	for name, call := range map[string]func() error{
+		"release": func() error { _, err := s.Transfers.Release(ctx, "t"); return err },
+		"capture": func() error { _, err := s.Transfers.Capture(ctx, "t", CaptureTransfer{}); return err },
+		"key":     func() error { _, err := s.Keys.Create(ctx, "p", CreateKey{Name: "k"}); return err },
+	} {
+		s.reset(reply{})
+		if err := call(); !OutcomeUnknown(err) || !strings.Contains(err.Error(), "current state") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	s.reset(refusal(403, "policy_frozen"))
+	var e *Error
+	if err := create(); OutcomeUnknown(err) || !errors.As(err, &e) || !e.PolicyRefusal() {
+		t.Errorf("a clean refusal: %v", err)
+	}
+	for name, call := range map[string]func() error{
+		"me":      func() error { _, err := s.Me(ctx); return err },
+		"preview": func() error { _, err := s.Transfers.Preview(ctx, CreateTransfer{}); return err },
+	} {
+		s.reset(make([]reply, 9)...) // net/http also repeats a GET on its own
+		if err := call(); err == nil || OutcomeUnknown(err) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := s.Transfers.Create(cancelled, CreateTransfer{Reference: "r"}); !errors.Is(err, context.Canceled) || OutcomeUnknown(err) {
+		t.Errorf("nothing was sent: %v", err)
+	}
+}
+
+func TestAnswersWithoutTheResourceFail(t *testing.T) {
+	s, ctx := newStub(t), context.Background()
+	for _, body := range []string{"", "null", "[]", "{}", `{"id":""}`, `{"id":5}`, "<html>", `"x"`} {
+		r := reply{200, body, nil}
+		s.reset(r, r, r)
+		if _, err := s.Transfers.Create(ctx, CreateTransfer{Reference: "r"}); !OutcomeUnknown(err) {
+			t.Errorf("%q: %v", body, err)
+		}
+		for name, call := range map[string]func() error{
+			"list":     func() error { _, err := s.Transfers.List(ctx, TransferFilter{}); return err },
+			"me":       func() error { _, err := s.Me(ctx); return err },
+			"keys":     func() error { _, err := s.Keys.List(ctx, "p"); return err },
+			"balances": func() error { _, err := s.Accounts.Balances(ctx, "a"); return err },
+			"preview":  func() error { _, err := s.Transfers.Preview(ctx, CreateTransfer{}); return err },
+		} {
+			s.reset(r, r, r)
+			if call() == nil {
+				t.Errorf("%s accepted %q", name, body)
+			}
+		}
+	}
+	s.reset(reply{200, "<html>", nil})
+	if s.Policies.Delete(ctx, "p") == nil {
+		t.Error("delete accepted a page")
+	}
+}
+
+func TestOptions(t *testing.T) {
+	for name, o := range map[string]Option{"retries": WithMaxRetries(-1), "timeout": WithTimeout(0), "client": WithHTTPClient(nil)} {
+		if _, err := New("http://localhost", "k", o); err == nil {
+			t.Errorf("a bad %s was accepted", name)
+		}
+	}
+	for _, key := range []string{"SECRET\n", "SEC\nRET", "SECRET\u200b", "SEC RET", ""} {
+		if _, err := New("http://localhost", key); err == nil || strings.Contains(err.Error(), "SEC") {
+			t.Errorf("key %q: %v", key, err)
+		}
+	}
+	for _, u := range []string{"http://example.com", "http://127.evil.com", "http://localhost.evil.com", "http://user:pw@localhost", "https://example.com?a=1", "https://example.com#a"} {
+		if _, err := New(u, "k"); err == nil {
+			t.Errorf("%s was accepted", u)
+		}
+	}
+	for _, u := range []string{"https://example.com", "https://example.com/ledger/", "http://localhost:1", "http://127.0.0.2:1", "http://[::1]:1"} {
+		if _, err := New(u, "k"); err != nil {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+	c, err := New("http://ledgerforge:8420", "SECRET", WithInsecureHTTP())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, format := range []string{"%v", "%+v", "%#v", "%s"} {
+		if s := fmt.Sprintf(format+format, c, *c); strings.Contains(s, "SECRET") {
+			t.Errorf("%s prints the key: %s", format, s)
+		}
+	}
+}
+
+func TestRepeatedCursor(t *testing.T) {
+	s := newStub(t)
+	for _, cursors := range [][]string{{"a", "a"}, {"a", "b", "a"}} {
+		var replies []reply
+		for _, c := range cursors {
+			replies = append(replies, reply{200, `{"data":[{"id":"1"}],"next_cursor":"` + c + `"}`, nil})
+		}
+		s.reset(replies...)
+		n, last := 0, error(nil)
+		for _, err := range s.Transfers.All(context.Background(), TransferFilter{}) {
+			if last = err; err == nil {
+				n++
+			}
+			if n > 10 {
+				break
+			}
+		}
+		if n != len(cursors) || last == nil || !strings.Contains(last.Error(), "repeated a cursor") {
+			t.Errorf("%v: %d items, %v", cursors, n, last)
+		}
+	}
+}
+
+func TestParseReceipt(t *testing.T) {
+	data, err := json.Marshal(loadVectors(t).Receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := string(data)
+	key := []string{loadVectors(t).Signing.PublicKey}
+	r, err := ParseReceipt(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyReceipt(r, key); err != nil {
+		t.Error(err)
+	}
+	if !strings.Contains(good, `"dup":1`) {
+		t.Fatal("the payload must keep its duplicate keys")
+	}
+	for name, bad := range map[string]string{
+		"unknown":            `{"verified_by":"x",` + good[1:],
+		"inexact":            `{"EVENT":{},` + good[1:],
+		"inexact last":       good[:len(good)-1] + `,"EVENT":{}}`,
+		"duplicate":          `{"version":"x",` + good[1:],
+		"escaped duplicate":  `{"\u0076ersion":"x",` + good[1:],
+		"unknown in event":   strings.Replace(good, `"event":{`, `"event":{"amount":"1",`, 1),
+		"duplicate in event": strings.Replace(good, `"event":{`, `"event":{"id":"x",`, 1),
+		"inexact in event":   strings.Replace(good, `"event":{`, `"event":{"ID":"x",`, 1),
+		"in checkpoint":      strings.Replace(good, `"checkpoint":{`, `"checkpoint":{"To_Seq":9,`, 1),
+		"in proof":           strings.Replace(good, `"proof":[{`, `"proof":[{"SIDE":"left",`, 1),
+		"trailing":           good + "{}",
+		"truncated":          good[:len(good)-1],
+		"list":               "[" + good + "]",
+		"null":               "null",
+		"empty":              "",
+	} {
+		if bad == good {
+			t.Fatalf("%s changes nothing", name)
+		}
+		if _, err := ParseReceipt([]byte(bad)); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+		var viaJSON Receipt
+		if name != "null" && json.Unmarshal([]byte(bad), &viaJSON) == nil {
+			t.Errorf("%s was accepted by json.Unmarshal", name)
+		}
 	}
 }
 

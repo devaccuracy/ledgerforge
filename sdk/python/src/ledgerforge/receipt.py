@@ -56,6 +56,12 @@ def _encode(*fields: Any) -> bytes:
     return bytes(out)
 
 
+def _only(name: str, value: dict[str, Any], allowed: str) -> None:
+    """Nothing vouches for other fields, so a receipt that has them could mislead its reader."""
+    if not value.keys() <= set(allowed.split()):
+        raise ReceiptError(f"{name} has an unknown field")
+
+
 def _same(a: Any, b: Any) -> bool:
     """Same JSON value and order of members. Unlike ==, it tells True from 1."""
     if type(a) is not type(b):
@@ -136,6 +142,11 @@ def verify_receipt(receipt: Receipt, trusted_keys: Sequence[str]) -> None:
         raise ReceiptError("the receipt is incomplete")
     if not all(isinstance(step, dict) for step in proof):
         raise ReceiptError("the proof has the wrong shape")
+    _only("the receipt", r, "version workspace_id event event_payload proof checkpoint")
+    _only("the event", ev, "id type subject_type subject_id actor_id payload occurred_at seq prev_hash hash")
+    _only("the checkpoint", cp, "workspace_id from_seq to_seq merkle_root head_hash key_id signature created_at")
+    for step in proof:
+        _only("a proof step", step, "side hash")
     if not r.get("workspace_id") or r["workspace_id"] != cp.get("workspace_id"):
         raise ReceiptError("the receipt and its checkpoint name different workspaces")
     seq = _integer("seq", ev.get("seq"))

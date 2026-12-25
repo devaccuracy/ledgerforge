@@ -186,8 +186,8 @@ class ReverseTransfer(TypedDict):
 
 
 class PolicyOutcome(TypedDict):
-    decision: Decision
-    code: NotRequired[str]
+    decision: Decision | Literal["not_evaluated"]  # not_evaluated: the preview failed before policy was consulted
+    code: NotRequired[str]  # an error code, or "approval_required"
     message: NotRequired[str]
     details: NotRequired[dict[str, Any]]
 

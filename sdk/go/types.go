@@ -209,8 +209,10 @@ type TransferFilter struct {
 }
 
 type PolicyOutcome struct {
-	Decision string         `json:"decision"` // allowed, approval_required or denied
-	Code     string         `json:"code,omitempty"`
+	// Decision is allowed, approval_required or denied, or not_evaluated if the preview failed
+	// before policy was consulted.
+	Decision string         `json:"decision"`
+	Code     string         `json:"code,omitempty"` // an error code, or approval_required
 	Message  string         `json:"message,omitempty"`
 	Details  map[string]any `json:"details,omitempty"`
 }
@@ -394,7 +396,9 @@ type Checkpoint struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
-// Receipt proves offline that a checkpoint covers an event. See VerifyReceipt.
+// Receipt proves offline that a checkpoint covers an event. See VerifyReceipt. Decoding one from
+// JSON fails on unknown, inexact and repeated names, because another reader of the same file could
+// see something else than what was verified.
 type Receipt struct {
 	Version     string `json:"version"`
 	WorkspaceID string `json:"workspace_id"`

@@ -14,8 +14,9 @@ before(async () => {
     let body = "";
     for await (const chunk of req) body += chunk;
     requests.push({ method: req.method, url: req.url, body: body && JSON.parse(body), auth: req.headers.authorization });
-    const r = replies.shift() ?? { status: 200, body: { data: [], next_cursor: "" }, headers: {} };
+    const r = replies.shift() ?? { status: 200, body: { id: "x", principal_id: "x", workspace_id: "x", balance: "0", would_succeed: true, data: [], next_cursor: "" }, headers: {} };
     if (r.status === 0) return req.socket.destroy();
+    if (r.status === -1) return; // never answers
     res.writeHead(r.status, r.headers).end(typeof r.body === "string" ? r.body : r.body && JSON.stringify(r.body));
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
@@ -113,10 +114,107 @@ test("retries only where it is safe", async () => {
   assert.equal((await lf.transfers.capture("t1", { reference: "c" })).id, "t1");
   assert.equal(requests.length, 2);
 
-  requests = []; reply(429, { error: { code: "rate_limited", message: "", details: {} } }, { "Retry-After": "1" }); reply(200, {});
+  requests = []; reply(429, { error: { code: "rate_limited", message: "", details: {} } }, { "Retry-After": "1" }); reply(200, { workspace_id: "w" });
   const start = Date.now();
   await lf.me();
   assert.ok(Date.now() - start >= 900, "Retry-After is respected");
+});
+
+const payment = () => ({ reference: "r", source: "@a", destination: "@b", asset: "USD", amount: "1" });
+const client = (o = {}) => new LedgerForge({ baseUrl: `http://127.0.0.1:${server.address().port}`, apiKey: "lfk_x", ...o });
+
+test("a lost answer is never reported as a refusal", async () => {
+  const lf = client({ maxRetries: 1 });
+  const lost = () => reply(0), bad = () => refusal(502, "unavailable"), html = () => reply(502, "<html>"), empty = () => reply(200, "");
+  for (const first of [lost, bad, html, empty]) {
+    for (const [status, code] of [[429, "rate_limited"], [401, "unauthenticated"], [403, "policy_frozen"], [500, "internal"]]) {
+      replies = []; first(); refusal(status, code);
+      await assert.rejects(lf.transfers.create(payment()), (e) =>
+        e instanceof LedgerForgeError && e.code === code && e.outcomeUnknown === true && !e.isPolicyRefusal && /same reference/.test(e.message));
+    }
+  }
+  for (const call of [() => lf.transfers.release("t"), () => lf.transfers.capture("t"), () => lf.keys.create("p", { name: "k" })]) {
+    replies = []; lost();
+    await assert.rejects(call(), (e) => e instanceof ConnectionError && e.outcomeUnknown === true && /current state/.test(e.message));
+  }
+  // A clean refusal, and calls that do not write, have a known outcome.
+  replies = []; refusal(403, "policy_frozen");
+  await assert.rejects(lf.transfers.create(payment()), (e) => e.outcomeUnknown === false && e.isPolicyRefusal);
+  for (const call of [() => lf.me(), () => lf.transfers.preview(payment())]) {
+    replies = []; lost(); lost(); lost();
+    await assert.rejects(call(), (e) => e instanceof ConnectionError && e.outcomeUnknown === false);
+  }
+});
+
+test("an answer without the resource is not a success", async () => {
+  const lf = client({ maxRetries: 0 });
+  for (const body of ["", "null", "[]", "{}", '{"id":""}', '{"id":5}', "<html>", '"x"']) {
+    replies = []; for (let i = 0; i < 3; i++) reply(200, body);
+    await assert.rejects(lf.transfers.create(payment()), (e) => e instanceof ConnectionError && e.outcomeUnknown === true, body);
+    for (const call of [() => lf.transfers.list(), () => lf.me(), () => lf.keys.list("p"), () => lf.accounts.balances("a"), () => lf.transfers.preview(payment())]) {
+      replies = []; for (let i = 0; i < 3; i++) reply(200, body);
+      await assert.rejects(call(), ConnectionError, body);
+    }
+  }
+  replies = []; reply(200, "<html>");
+  await assert.rejects(lf.policies.delete("p"), ConnectionError);
+});
+
+test("a retry sends the same bytes", async () => {
+  const body = payment();
+  reply(0); reply(201, { id: "t" });
+  const call = lf.transfers.create(body);
+  body.reference = "other"; body.amount = "999";
+  await call;
+  assert.deepEqual(requests.map((r) => r.body.amount + r.body.reference), ["1r", "1r"]);
+});
+
+test("options are checked", async () => {
+  await client({ maxRetries: undefined, timeoutMs: undefined, deadlineMs: undefined, fetch: undefined }).me();
+  for (const o of [{ maxRetries: NaN }, { maxRetries: -1 }, { maxRetries: 1.5 }, { maxRetries: Infinity }, { timeoutMs: 0 }, { timeoutMs: NaN }, { timeoutMs: "x" }, { timeoutMs: 2 ** 32 }, { deadlineMs: 0 }, { deadlineMs: NaN }])
+    assert.throws(() => client(o), RangeError, JSON.stringify(o));
+  for (const key of ["SECRET\n", "SEC\nRET", "SECRET\u200b", "SEC RET", "", undefined])
+    assert.throws(() => client({ apiKey: key }), (e) => e instanceof TypeError && !`${e.stack}${e.cause}`.includes("SEC"));
+  for (const url of ["http://example.com", "http://127.evil.com", "http://localhost.evil.com", "http://user:pw@localhost", "ftp://localhost", "x", "", "https://example.com?a=1", "https://example.com#a"])
+    assert.throws(() => client({ baseUrl: url }), TypeError, url);
+  for (const url of ["https://example.com", "https://example.com/ledger/", "http://localhost:1", "http://127.0.0.2:1", "http://[::1]:1"]) client({ baseUrl: url });
+  client({ baseUrl: "http://ledgerforge:8420", allowInsecureHttp: true });
+});
+
+test("deadline and abort", async () => {
+  const never = () => { replies = []; for (let i = 0; i < 9; i++) reply(-1); };
+  never();
+  let start = Date.now();
+  await assert.rejects(client({ timeoutMs: 80, maxRetries: 8, deadlineMs: 600 }).transfers.create(payment()), (e) => e instanceof ConnectionError && e.outcomeUnknown);
+  assert.ok(Date.now() - start < 1000);
+  assert.ok(requests.length >= 2 && requests.length < 9);
+
+  replies = []; reply(429, { error: { code: "rate_limited", message: "", details: {} } }, { "Retry-After": "30" });
+  start = Date.now();
+  await assert.rejects(lf.withOptions({ deadlineMs: 500 }).me(), LedgerForgeError);
+  assert.ok(Date.now() - start < 1000, "does not wait past the deadline");
+
+  never();
+  const stop = new AbortController();
+  requests = []; start = Date.now();
+  setTimeout(() => stop.abort(new Error("enough")), 60);
+  await assert.rejects(lf.withOptions({ signal: stop.signal }).transfers.create(payment()), (e) => e instanceof ConnectionError && e.outcomeUnknown && e.cause.message === "enough");
+  assert.ok(Date.now() - start < 1000);
+  assert.equal(requests.length, 1);
+  await assert.rejects(lf.withOptions({ signal: stop.signal }).transfers.create(payment()), (e) => e instanceof ConnectionError && !e.outcomeUnknown);
+  assert.equal(requests.length, 1, "nothing is sent after an abort");
+  replies = [];
+  await lf.me(); // the original client is unchanged
+});
+
+test("a repeated cursor stops iteration", async () => {
+  for (const cursors of [["a", "a"], ["a", "b", "a"]]) {
+    replies = [];
+    for (const c of cursors) reply(200, { data: [{ id: 1 }], next_cursor: c });
+    let n = 0;
+    await assert.rejects(async () => { for await (const _ of lf.transfers.each()) n++; }, /repeated a cursor/);
+    assert.equal(n, cursors.length);
+  }
 });
 
 test("iterators follow cursors", async () => {
@@ -176,6 +274,7 @@ test("receipts verify against the server's vectors", async () => {
   assert.equal(checked, 28);
 
   const changes = [
+    (r) => { r.verified_by = "x"; }, (r) => { r.EVENT = r.event; }, (r) => { r.event.amount = "1"; }, (r) => { r.proof[0].note = "x"; }, (r) => { r.checkpoint.note = "x"; },
     (r) => { r.version = "v2"; }, (r) => { r.workspace_id = "wsp_x"; }, (r) => { r.event.id += "x"; }, (r) => { r.event.type = "transfer.held"; },
     (r) => { r.event.actor_id = "prn_2"; }, (r) => { r.event.subject_id = "trf_2"; }, (r) => { delete r.event.actor_id; }, (r) => { r.event.seq = 4; },
     (r) => { r.event.seq = 99; }, (r) => { delete r.event.seq; }, (r) => { r.event.occurred_at = "2026-01-02T03:04:05.120005Z"; }, (r) => { r.event.occurred_at = "2026-01-02T03:04:05.1200041Z"; },

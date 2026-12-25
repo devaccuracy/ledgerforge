@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -94,10 +96,76 @@ func hashedTime(t time.Time) (string, error) {
 	return t.UTC().Format("2006-01-02T15:04:05.000000Z"), nil
 }
 
+// ParseReceipt reads one receipt, for example from a file somebody sent, for VerifyReceipt.
+func ParseReceipt(data []byte) (Receipt, error) {
+	var r *Receipt
+	if err := json.Unmarshal(data, &r); err != nil {
+		return Receipt{}, fmt.Errorf("ledgerforge: decode receipt: %w", err)
+	}
+	if r == nil {
+		return Receipt{}, errors.New("ledgerforge: decode receipt: it is null")
+	}
+	return *r, nil
+}
+
+func (r *Receipt) UnmarshalJSON(data []byte) error {
+	type plain Receipt
+	fields, err := members(data, plain{})
+	if err != nil {
+		return err
+	}
+	if _, err := members(fields["event"], Event{}); err != nil {
+		return fmt.Errorf("event: %w", err)
+	}
+	if _, err := members(fields["checkpoint"], Checkpoint{}); err != nil {
+		return fmt.Errorf("checkpoint: %w", err)
+	}
+	var steps []json.RawMessage
+	if err := json.Unmarshal(fields["proof"], &steps); err != nil {
+		return fmt.Errorf("proof: %w", err)
+	}
+	for _, step := range steps {
+		if _, err := members(step, ProofStep{}); err != nil {
+			return fmt.Errorf("proof: %w", err)
+		}
+	}
+	return json.Unmarshal(data, (*plain)(r))
+}
+
+// members splits an object whose names must be those of the struct like, exactly and once.
+func members(data []byte, like any) (map[string]json.RawMessage, error) {
+	d := json.NewDecoder(bytes.NewReader(data))
+	if t, err := d.Token(); err != nil || t != json.Delim('{') {
+		return nil, errors.New("an object is missing")
+	}
+	var names []string
+	for typ, i := reflect.TypeOf(like), 0; i < typ.NumField(); i++ {
+		name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+		names = append(names, name)
+	}
+	out := map[string]json.RawMessage{}
+	for d.More() {
+		t, err := d.Token()
+		if err != nil {
+			return nil, err
+		}
+		name, _ := t.(string)
+		if _, repeated := out[name]; repeated || !slices.Contains(names, name) {
+			return nil, fmt.Errorf("the field %q is unknown or repeated", name)
+		}
+		var value json.RawMessage
+		if err := d.Decode(&value); err != nil {
+			return nil, err
+		}
+		out[name] = value
+	}
+	return out, nil
+}
+
 // VerifyReceipt proves offline that the event happened as the receipt says, under a checkpoint
 // signed by a trusted key. It returns nil only for that. Trusted keys are base64 Ed25519 public
 // keys, from the audit status. Get them once, over a channel you trust, and never from the
-// receipt's sender.
+// receipt's sender. Read the receipt with ParseReceipt.
 func VerifyReceipt(r Receipt, trustedKeys []string) error {
 	if err := verifyReceipt(r); err != nil {
 		return fmt.Errorf("ledgerforge: receipt: %w", err)
