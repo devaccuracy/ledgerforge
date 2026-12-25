@@ -1,4 +1,4 @@
-.PHONY: build test test-sdk test-db lint fmt check
+.PHONY: build test test-sdk test-system test-db lint fmt check
 export LF_TEST_DATABASE_URL ?= postgres://postgres:lf@127.0.0.1:55499/postgres?sslmode=disable
 export LF_TEST_REQUIRED ?= 1
 
@@ -20,6 +20,10 @@ test-sdk:
 	cd sdk/go && go vet ./... && go test -race -count=1 ./...
 	cd sdk/typescript && npm install --no-audit --no-fund --silent && npm test
 	cd sdk/python && PYTHONPATH=src python3 -m unittest discover -s tests
+
+# The real binary under load, with crashes.
+test-system: build
+	LF_SYSTEM_BINARY=$(CURDIR)/bin/ledgerforge go test -race -count=1 ./test/system
 
 check: lint test test-sdk build
 
