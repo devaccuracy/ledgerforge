@@ -1,0 +1,68 @@
+package policy
+
+import (
+	"net/http"
+	"slices"
+
+	"github.com/devaccuracy/ledgerforge/v2/internal/domain"
+)
+
+// covers reports whether holding scopes includes scope. "*" covers everything except the scopes
+// that must be granted by name.
+func covers(held []string, scope string) bool {
+	return domain.Actor{Principal: domain.Principal{Scopes: held}}.Can(scope)
+}
+
+// cleanScopes validates, sorts and deduplicates scopes. It never returns nil.
+func cleanScopes(scopes []string) ([]string, error) {
+	out := append([]string{}, scopes...)
+	for _, scope := range out {
+		if scope != domain.ScopeAll && !slices.Contains(domain.AllScopes, scope) {
+			return nil, domain.Invalid("unknown scope %q", scope).With("field", "scopes")
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
+}
+
+// effectiveScopes intersects scopes along the path. Children are created with a subset, but a
+// human's scopes can shrink later, and then everything below shrinks with it.
+func effectiveScopes(path []node) []string {
+	if len(path) == 0 {
+		return []string{}
+	}
+	held := path[0].Principal.Scopes
+	for _, n := range path[1:] {
+		var next []string
+		for _, scope := range append([]string{domain.ScopeAll}, domain.AllScopes...) {
+			if slices.Contains(next, domain.ScopeAll) && covers(next, scope) {
+				continue // already said by "*"
+			}
+			if covers(held, scope) && covers(n.Principal.Scopes, scope) {
+				next = append(next, scope)
+			}
+		}
+		held = next
+	}
+	return append([]string{}, held...)
+}
+
+// checkGrant refuses scopes that the parent or the caller does not hold.
+func checkGrant(a domain.Actor, scopes []string, parent []node) error {
+	if len(parent) > 0 {
+		held := effectiveScopes(parent)
+		for _, scope := range scopes {
+			if !covers(held, scope) {
+				return domain.E(http.StatusUnprocessableEntity, domain.CodeScopeExceedsParent,
+					"the parent does not hold the %s scope", scope).
+					With("scope", scope).With("principal_id", parent[len(parent)-1].Principal.ID)
+			}
+		}
+	}
+	for _, scope := range scopes {
+		if !a.Can(scope) {
+			return domain.Forbidden("you cannot grant the %s scope, because you do not hold it", scope).With("required_scope", scope)
+		}
+	}
+	return nil
+}
