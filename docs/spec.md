@@ -185,8 +185,14 @@ step the ancestor nearest the root is reported:
 - **Receipt:** an event, its Merkle path and its checkpoint. Anyone can verify it offline.
 - **Verify** replays all entries against counters; checks that posted debits equal posted credits
   per asset, that each transfer's status, legs and entries agree, and that approvals and
-  admissions match; then recomputes every hash, root and signature. An anchor file is a list of
-  previously exported checkpoints; any difference is a finding.
+  admissions match; compares transfers, accounts, principals, keys, policies, approvals, refusals and
+  the halt state with their events; then recomputes every hash, root and signature. An anchor file is
+  a list of previously exported checkpoints; any difference is a finding.
+- With a signing key or trusted key configured, an unsigned checkpoint is a finding, unless it is
+  from before `LF_UNSIGNED_BEFORE`, the time at which signing was switched on.
+- A running sealer remembers each chain head. If the database's chain goes back or changes, it logs
+  an error, stops sealing that workspace and says so in the audit status. A restart forgets this.
+- One response has at most 200 receipts and 4 MiB of payloads for a transfer, otherwise 413.
 - Say **tamper-evident**, never tamper-proof. Without an external anchor, someone who can rewrite
   the whole database can also rewrite the chain. The docs must say so.
 
@@ -196,6 +202,7 @@ step the ancestor nearest the root is reported:
 - Body: `{"id","type","subject_id","actor_id","occurred_at","data"}`. Header
   `LedgerForge-Signature: t=<unix>,v1=<hex HMAC-SHA256 of "<t>.<body>">`. Secrets start `whsec_`.
 - Retry with exponential backoff and jitter, 12 attempts over about 24 hours, then `failed`.
+  One workspace uses at most a quarter of the delivery slots and has at most 20 enabled endpoints.
   A crash mid-delivery may deliver twice; receivers deduplicate on `id`.
 - Private, loopback, link-local and metadata addresses are refused at dial time, and redirects
   are not followed, unless `LF_WEBHOOK_ALLOW_PRIVATE=true`.
@@ -256,11 +263,9 @@ There is no approve tool: an agent must not be able to approve.
 ## Configuration
 
 Environment only: `LF_DATABASE_URL` (required), `LF_LISTEN` (`:8420`), `LF_OPERATOR_TOKEN`,
-`LF_SIGNING_KEY` (base64 Ed25519 seed), `LF_TRUSTED_KEYS` (comma-separated base64 Ed25519 public keys
-that `verify` and `receipt verify` also accept, such as keys retired by rotation), `LF_MAX_CONNS`,
-`LF_LOG_LEVEL`, `LF_MCP_ENABLED` (`true`), `LF_WEBHOOK_ALLOW_PRIVATE`, `LF_RATE_LIMIT_RPS` (per API key,
-and per client address for failed authentication; unset or 0 disables both).
-`ledgerforge serve` migrates, serves HTTP and runs the workers. `--no-workers` and `ledgerforge worker` split them.
+`LF_SIGNING_KEY` (base64 Ed25519 seed), `LF_UNSIGNED_BEFORE` (RFC 3339; see Audit), `LF_MAX_CONNS`, `LF_LOG_LEVEL`, `LF_MCP_ENABLED` (`true`),
+`LF_WEBHOOK_ALLOW_PRIVATE`, `LF_RATE_LIMIT_RPS`. `ledgerforge serve` migrates, serves HTTP and runs
+the workers. `--no-workers` and `ledgerforge worker` split them.
 
 ## CLI
 

@@ -6,7 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"strconv"
-	"strings"
+	"time"
 
 	"github.com/devaccuracy/ledgerforge/v2/internal/httpapi"
 )
@@ -17,7 +17,7 @@ type config struct {
 	listen              string
 	operatorToken       string
 	signingKey          string
-	trustedKeys         []string // base64 Ed25519 public keys
+	unsignedBefore      time.Time // checkpoints created earlier may be unsigned
 	maxConns            int32
 	logLevel            slog.Level
 	mcpEnabled          bool
@@ -43,6 +43,13 @@ func loadConfig(getenv func(string) string) (config, error) {
 	}
 	if c.operatorToken != "" && len(c.operatorToken) < httpapi.MinOperatorToken {
 		errs = append(errs, fmt.Errorf("LF_OPERATOR_TOKEN must have at least %d characters", httpapi.MinOperatorToken))
+	}
+	if v := getenv("LF_UNSIGNED_BEFORE"); v != "" {
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("LF_UNSIGNED_BEFORE must be an RFC 3339 time, not %q", v))
+		}
+		c.unsignedBefore = t
 	}
 	if v := getenv("LF_MAX_CONNS"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 32)

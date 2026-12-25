@@ -22,12 +22,8 @@ func wire(db *store.DB, c config) (services, error) {
 			return services{}, err
 		}
 	}
-	trusted, err := parseKeys(c.trustedKeys)
-	if err != nil {
-		return services{}, fmt.Errorf("LF_TRUSTED_KEYS: %w", err)
-	}
 	auditor := audit.New(db, signer)
-	auditor.Trust(trusted...)
+	auditor.AllowUnsignedBefore(c.unsignedBefore)
 	agents := policy.New(db)
 	transfers := ledger.New(db, agents)
 	agents.UseSettler(transfers)

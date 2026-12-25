@@ -204,7 +204,7 @@ func TestAuditExport(t *testing.T) {
 }
 
 func TestSplitReceipts(t *testing.T) {
-	for in, want := range map[string]int{`{"version":"x"}`: 1, `[{},{}]`: 2, `{"data":[{}],"next_cursor":""}`: 1, `[]`: 0, `{"data":[]}`: 0, `x`: 0, ``: 0} {
+	for in, want := range map[string]int{`{"version":"x"}`: 1, `[{},{}]`: 2, `{"data":[{}],"next_cursor":""}`: 1, `[]`: 0, `{"data":[]}`: 0, `{"data":[{}],"event":{}}`: 0, `x`: 0, ``: 0} {
 		got, err := splitReceipts([]byte(in))
 		if len(got) != want || (err != nil) != (want == 0) {
 			t.Errorf("%q: %d %v", in, len(got), err)

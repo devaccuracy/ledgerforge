@@ -85,8 +85,8 @@ func (a *app) verify(ctx context.Context, args []string) error {
 		if *asJSON {
 			continue
 		}
-		fmt.Fprintf(a.stdout, "%s: %d accounts, %d entries, %d transfers, %d events, %d checkpoints checked; anchored: %t; pending: %d; findings: %d\n",
-			r.WorkspaceID, r.Accounts, r.Entries, r.Transfers, r.Events, r.Checkpoints, r.Anchored, r.Pending, len(r.Findings))
+		fmt.Fprintf(a.stdout, "%s: %d accounts, %d entries, %d transfers, %d events, %d checkpoints (%d signed, %d unsigned) checked; anchored up to event: %d; pending: %d; findings: %d\n",
+			r.WorkspaceID, r.Accounts, r.Entries, r.Transfers, r.Events, r.Checkpoints, r.Signed, r.Unsigned, r.AnchoredSeq, r.Pending, len(r.Findings))
 		for _, f := range r.Findings {
 			fmt.Fprintf(a.stdout, "  FINDING %s %s: %s", f.Kind, f.Subject, f.Message)
 			if f.Expected != "" || f.Actual != "" {
@@ -246,6 +246,8 @@ func (a *app) receiptVerify(_ context.Context, args []string) error {
 			continue
 		}
 		fmt.Fprintf(a.stdout, "receipt %d: verified: event %s (%s) of %s at %s\n", i+1, r.Event.ID, r.Event.Type, r.Event.SubjectID, r.Event.OccurredAt.Format("2006-01-02T15:04:05Z07:00"))
+		// What was verified, not the file's text, which could be laid out to mislead.
+		fmt.Fprintf(a.stdout, "  by %s: %s\n", r.Event.ActorID, r.EventPayload)
 	}
 	if failed > 0 {
 		if len(trusted) == 0 {
@@ -265,14 +267,20 @@ func splitReceipts(data []byte) ([]json.RawMessage, error) {
 			return nil, fmt.Errorf("the file is not valid JSON: %w", err)
 		}
 	} else {
-		var page struct {
-			Data []json.RawMessage `json:"data"`
-		}
+		var page map[string]json.RawMessage
 		if err := json.Unmarshal(data, &page); err != nil {
 			return nil, fmt.Errorf("the file is not valid JSON: %w", err)
 		}
-		if list = page.Data; list == nil {
-			list = []json.RawMessage{data}
+		list = []json.RawMessage{data}
+		if raw, ok := page["data"]; ok {
+			for name := range page {
+				if name != "data" && name != "next_cursor" {
+					return nil, fmt.Errorf("the file has the unexpected field %q next to \"data\"", name)
+				}
+			}
+			if err := json.Unmarshal(raw, &list); err != nil {
+				return nil, fmt.Errorf("\"data\" is not a list of receipts: %w", err)
+			}
 		}
 	}
 	if len(list) == 0 {
