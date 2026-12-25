@@ -20,9 +20,12 @@ A new engine with a new API and database schema. Version 1 databases are importe
 - Balances and entries as of any date.
 - A sealed event chain with signed checkpoints, receipts that can be checked offline, and `ledgerforge verify` with
   comparison against checkpoints kept elsewhere.
-- Workspaces isolated by PostgreSQL row-level security.
+- `audit resume`, the only way to continue sealing after a chain went back or changed.
+- Workspaces isolated by PostgreSQL row-level security, with a database role of their own per deployment.
 - An MCP server with 13 tools at `/mcp`, under the same keys and limits as the HTTP API.
 - Signed webhooks with retries, refused for private network addresses.
+- `expected_version` when saving a policy, so that nobody overwrites a change they have not seen.
+- `/metrics` in Prometheus format, limits on every lock wait and request, and clear answers when the database is away.
 - An OpenAPI 3.1 document and SDKs for TypeScript, Python and Go.
 - `import-v1`, which copies a v1 database and compares every account, and `demo`, which fills a sample workspace.
 
