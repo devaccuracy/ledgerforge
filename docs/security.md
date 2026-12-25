@@ -66,6 +66,8 @@ decision was right.
 - Export checkpoints on a schedule, at least daily, and store them under separate control.
 - Set `LF_SIGNING_KEY` if others will check your receipts, and keep a copy of it outside the database's backups.
 - Give each agent its own key. Give approval to people or services that agents cannot reach.
+- When a person leaves, freeze or revoke their principal. The scopes in `LedgerForge-Act-As` count for one request, so
+  sending fewer of them does not stop the agents that the person created.
 - When a key leaks, revoke it, then look in the event log for what it created before that. Keys, agents, webhook
   endpoints and scheduled transfers stay in force until you revoke, disable or release them too. If in doubt, freeze
   the agent, which stops its scheduled transfers and everything it delegated to.
