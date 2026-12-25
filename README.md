@@ -101,11 +101,11 @@ check one payment offline, including who approved it and the reason the agent ga
 
 ## Develop
 
-Go 1.26 and Docker.
+Go 1.26 and Docker. The SDK tests also need Node.js and Python.
 
 ```sh
 make test-db   # a disposable in-memory PostgreSQL
-make check     # format, vet, race tests, build
+make check     # format, vet, race tests, SDK tests, build
 ```
 
 `test/system` runs the real binary, kills it repeatedly under load, and checks that no money was lost, paid
