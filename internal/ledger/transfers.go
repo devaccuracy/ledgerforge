@@ -102,13 +102,13 @@ func (s *Service) create(ctx context.Context, a domain.Actor, in []domain.Create
 }
 
 // requireMover checks the caller may move money. A transfer always names the principal that
-// started it, so a bare operator token has to act for someone.
+// started it, and a capture the one that made it, so a bare operator token has to act for someone.
 func requireMover(a domain.Actor) error {
 	if err := a.Require(domain.ScopeTransfersWrite); err != nil {
 		return err
 	}
 	if a.Principal.ID == "" {
-		return domain.Forbidden("an operator must act for a person to create transfers")
+		return domain.Forbidden("an operator must act for a person to move money")
 	}
 	return nil
 }
