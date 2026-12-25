@@ -73,3 +73,13 @@ decision was right.
 - Treat names, descriptions, metadata and agent reasons as untrusted text wherever you show them, above all when you
   pass them to another model.
 - Check webhook signatures and deduplicate by event ID, because a delivery can arrive twice.
+
+## Running it
+
+- The database login must own its database and have `CREATEROLE`; it need not be a superuser. `migrate` creates one role
+  per database, named `lf_tenant_...`. Dropping the database leaves that role behind, so drop it as well.
+- Connect directly to PostgreSQL. Connection poolers such as PgBouncer have not been tested.
+- A server that stalls in the middle of a payment can delay other payments, a freeze or a halt by about 10 seconds, until
+  PostgreSQL ends its session.
+- When a 503 says that the outcome is not known, repeat the request with the same reference. If it has none, read the
+  state first.
