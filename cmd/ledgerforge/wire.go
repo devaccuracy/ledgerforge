@@ -1,5 +1,3 @@
-//go:build integrated
-
 package main
 
 import (
