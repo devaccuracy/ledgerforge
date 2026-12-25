@@ -61,8 +61,10 @@ decision was right.
 - Export checkpoints on a schedule, at least daily, and store them under separate control.
 - Set `LF_SIGNING_KEY` if others will check your receipts, and keep a copy of it outside the database's backups.
 - Give each agent its own key. Give approval to people or services that agents cannot reach.
-- When a key leaks, revoke it, then look in the event log for keys and agents it created before that. They stay valid
-  until you revoke them too.
+- When a key leaks, revoke it, then look in the event log for what it created before that. Keys, agents, webhook
+  endpoints and scheduled transfers stay in force until you revoke, disable or release them too. If in doubt, freeze
+  the agent, which stops its scheduled transfers and everything it delegated to.
+- Keep the servers' clocks synchronised. Budget windows and expiry use the server's clock.
 - Treat names, descriptions, metadata and agent reasons as untrusted text wherever you show them, above all when you
   pass them to another model.
 - Check webhook signatures and deduplicate by event ID, because a delivery can arrive twice.
