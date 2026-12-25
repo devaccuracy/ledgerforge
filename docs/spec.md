@@ -266,6 +266,8 @@ step the ancestor nearest the root is reported:
 - **Limits of stops.** Changes made while no sealer runs are not noticed this way. The stop is a row in the
   same database, so whoever can change the chain can also remove it, and can invent a well-formed
   `audit.resumed` event. That leaves a line in the log of every running sealer.
+  A resume accepted while the workspace has no sealed event gives sealers nothing to compare with until
+  they seal again.
 - One response has at most 200 receipts and 4 MiB of payloads for a transfer, otherwise 413.
 - Say **tamper-evident**, never tamper-proof. Without an external anchor, someone who can write to the
   database can also rewrite the chain, and a signing key does not prevent it. The docs must say so. An
