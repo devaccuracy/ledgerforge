@@ -241,8 +241,10 @@ type AuditStatus struct {
 	Unsealed       int64       `json:"unsealed"`
 	OldestUnsealed *time.Time  `json:"oldest_unsealed,omitempty"`
 	LastCheckpoint *Checkpoint `json:"last_checkpoint,omitempty"`
-	SigningKeyID   string      `json:"signing_key_id,omitempty"`
-	PublicKey      string      `json:"public_key,omitempty"` // base64 Ed25519
+	// SealingStopped says why this server refuses to seal the workspace, if it does.
+	SealingStopped string `json:"sealing_stopped,omitempty"`
+	SigningKeyID   string `json:"signing_key_id,omitempty"`
+	PublicKey      string `json:"public_key,omitempty"` // base64 Ed25519
 }
 
 type Finding struct {
@@ -255,14 +257,20 @@ type Finding struct {
 
 // AuditReport separates evidence of change (Findings) from events not sealed yet (Pending).
 type AuditReport struct {
-	OK          bool      `json:"ok"`
-	Accounts    int64     `json:"accounts_checked"`
-	Entries     int64     `json:"entries_replayed"`
-	Transfers   int64     `json:"transfers_checked"`
-	Events      int64     `json:"events_checked"`
-	Checkpoints int64     `json:"checkpoints_checked"`
-	Pending     int64     `json:"pending"`
-	Anchored    bool      `json:"anchored"`
+	OK          bool  `json:"ok"`
+	Accounts    int64 `json:"accounts_checked"`
+	Entries     int64 `json:"entries_replayed"`
+	Transfers   int64 `json:"transfers_checked"`
+	Events      int64 `json:"events_checked"`
+	Checkpoints int64 `json:"checkpoints_checked"`
+	// Signed and Unsigned count the checkpoints with and without a signature.
+	Signed   int64 `json:"checkpoints_signed"`
+	Unsigned int64 `json:"checkpoints_unsigned"`
+	Pending  int64 `json:"pending"`
+	Anchored bool  `json:"anchored"`
+	// AnchoredSeq is the newest event covered by an anchor checkpoint that matched. Without a
+	// newer anchor, nothing outside the database vouches for later events.
+	AnchoredSeq int64     `json:"anchored_seq"`
 	Findings    []Finding `json:"findings"`
 	CheckedAt   time.Time `json:"checked_at"`
 }
