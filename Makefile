@@ -1,4 +1,4 @@
-.PHONY: build test test-db lint fmt check
+.PHONY: build test test-sdk test-db lint fmt check
 export LF_TEST_DATABASE_URL ?= postgres://postgres:lf@127.0.0.1:55499/postgres?sslmode=disable
 export LF_TEST_REQUIRED ?= 1
 
@@ -6,16 +6,22 @@ build:
 	CGO_ENABLED=0 go build -trimpath -o bin/ledgerforge ./cmd/ledgerforge
 
 fmt:
-	gofmt -w cmd internal
+	gofmt -w api cmd internal sdk test
 
 lint:
-	test -z "$$(gofmt -l cmd internal)"
+	test -z "$$(gofmt -l api cmd internal sdk test)"
 	go vet ./...
 
 test:
 	go test -race -count=1 ./...
 
-check: lint test build
+# Needs Node 20 or later and Python 3.10 or later.
+test-sdk:
+	cd sdk/go && go vet ./... && go test -race -count=1 ./...
+	cd sdk/typescript && npm install --no-audit --no-fund --silent && npm test
+	cd sdk/python && PYTHONPATH=src python3 -m unittest discover -s tests
+
+check: lint test test-sdk build
 
 # A disposable in-memory database for tests. Never point tests at a real database.
 test-db:
