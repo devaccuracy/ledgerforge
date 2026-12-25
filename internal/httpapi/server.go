@@ -1,0 +1,333 @@
+// Package httpapi exposes the LedgerForge services over HTTP. It authenticates, decodes and
+// maps errors. Scopes, policy and money rules belong to the services.
+package httpapi
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"fmt"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/url"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/devaccuracy/ledgerforge/v2/internal/domain"
+)
+
+// Options configures New. The four services are required.
+type Options struct {
+	Ledger   domain.LedgerService
+	Agents   domain.AgentService
+	Audit    domain.AuditService
+	Webhooks domain.WebhookService
+
+	// Ready reports whether the database can be used. Nil means always ready.
+	Ready func(context.Context) error
+	// OperatorToken enables operator access. Tokens under MinOperatorToken are ignored.
+	OperatorToken string
+	// RateLimit is requests per second for each API key, with bursts of twice that. 0 disables it.
+	RateLimit float64
+	Logger    *slog.Logger
+	// MCP, if set, serves /mcp for authenticated callers, who are available from ActorFrom.
+	MCP http.Handler
+}
+
+type server struct {
+	Options
+	operatorEnabled bool
+	operatorHash    [32]byte
+	limiter         *limiter
+	mux             *http.ServeMux
+}
+
+// New returns the complete HTTP API.
+func New(o Options) http.Handler {
+	if o.Logger == nil {
+		o.Logger = slog.New(slog.DiscardHandler)
+	}
+	s := &server{Options: o, mux: http.NewServeMux()}
+	if len(o.OperatorToken) >= MinOperatorToken {
+		s.operatorEnabled, s.operatorHash = true, sha256.Sum256([]byte(o.OperatorToken))
+	}
+	if o.RateLimit > 0 {
+		s.limiter = newLimiter(o.RateLimit)
+	}
+	for _, rt := range s.routes() {
+		s.mux.Handle(rt.method+" "+rt.path, s.route(rt))
+	}
+	if o.MCP != nil {
+		s.mux.Handle("/mcp", s.route(route{path: "/mcp", handle: func(c *call) error {
+			c.r.Body = http.MaxBytesReader(c.w, c.r.Body, maxBody)
+			o.MCP.ServeHTTP(c.w, c.r)
+			return nil
+		}}))
+	}
+	return s
+}
+
+// Routes lists every "METHOD /path" of the JSON API and health checks, for documentation tests.
+func Routes() []string {
+	var out []string
+	for _, rt := range (&server{}).routes() {
+		out = append(out, rt.method+" "+rt.path)
+	}
+	return out
+}
+
+type access int
+
+const (
+	accessWorkspace access = iota // any credential, in a workspace
+	accessPublic
+	accessOperator // the operator token, outside any workspace
+)
+
+type route struct {
+	method, path string
+	access       access
+	handle       func(*call) error
+}
+
+// call is one authenticated request.
+type call struct {
+	w     http.ResponseWriter
+	r     *http.Request
+	ctx   context.Context
+	actor domain.Actor
+}
+
+func (c *call) id() string { return c.r.PathValue("id") }
+
+// body decodes a required JSON object.
+func (c *call) body(dst any) error {
+	if err := c.noQuery(); err != nil {
+		return err
+	}
+	data, err := readBody(c.w, c.r)
+	if err != nil {
+		return err
+	}
+	return decodeStrict(data, dst)
+}
+
+// optionalBody also accepts no body at all.
+func (c *call) optionalBody(dst any) error {
+	if err := c.noQuery(); err != nil {
+		return err
+	}
+	data, err := readBody(c.w, c.r)
+	if err != nil || len(data) == 0 {
+		return err
+	}
+	return decodeStrict(data, dst)
+}
+
+func (c *call) noBody() error { return c.optionalBody(&struct{}{}) }
+
+// noQuery rejects query parameters on routes that take none.
+func (c *call) noQuery() error {
+	q, err := parseQuery(c.r.URL.RawQuery)
+	if err != nil {
+		return err
+	}
+	return q.done()
+}
+
+func (s *server) route(rt route) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		info := infoFrom(r.Context())
+		info.route = rt.path
+		c := &call{w: w, r: r, ctx: r.Context()}
+		if rt.access != accessPublic {
+			actor, err := s.authenticate(c.ctx, r.Header, rt.access == accessWorkspace)
+			info.actor = actor
+			if err == nil {
+				err = s.checkRate(w, actor)
+			}
+			if err == nil && rt.access == accessOperator && !actor.Operator {
+				err = domain.Forbidden("this endpoint needs the operator token")
+			}
+			if err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+			c.actor = actor
+			c.ctx = context.WithValue(c.ctx, actorKey{}, actor)
+			c.r = r.WithContext(c.ctx)
+		}
+		if err := rt.handle(c); err != nil {
+			s.writeError(w, r, err)
+		}
+	})
+}
+
+func (s *server) checkRate(w http.ResponseWriter, a domain.Actor) error {
+	if s.limiter == nil {
+		return nil
+	}
+	key := a.KeyID
+	if key == "" {
+		key = a.WorkspaceID + "/" + a.ID()
+	}
+	wait, ok := s.limiter.allow(key)
+	if ok {
+		return nil
+	}
+	seconds := int(math.Ceil(wait.Seconds()))
+	w.Header().Set("Retry-After", strconv.Itoa(max(1, seconds)))
+	return domain.E(http.StatusTooManyRequests, domain.CodeRateLimited, "too many requests; wait and try again").
+		With("retry_after_seconds", max(1, seconds))
+}
+
+type requestInfo struct {
+	id    string
+	route string
+	actor domain.Actor
+}
+
+type infoKey struct{}
+
+func infoFrom(ctx context.Context) *requestInfo {
+	if i, ok := ctx.Value(infoKey{}).(*requestInfo); ok {
+		return i
+	}
+	return &requestInfo{}
+}
+
+// ServeHTTP gives every request an ID, one log line, panic recovery and JSON errors. The log
+// has the route pattern rather than the URL, because paths and queries carry customer data.
+func (s *server) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	info := &requestInfo{id: "req_" + strings.ToLower(rand.Text())}
+	r = r.WithContext(context.WithValue(r.Context(), infoKey{}, info))
+	w := &recorder{ResponseWriter: rw}
+	h := w.Header()
+	h.Set("X-Request-Id", info.id)
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+
+	defer func() {
+		p := recover()
+		aborted := p == http.ErrAbortHandler
+		if p != nil && !aborted {
+			s.Logger.Error("panic", "request_id", info.id, "route", info.route, "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+			if w.status == 0 {
+				s.sendError(w, info, domain.Internal(nil))
+			} else {
+				aborted = true // part of a response went out; do not let it look complete
+			}
+		}
+		level := slog.LevelInfo
+		if info.route == "/healthz" || info.route == "/readyz" {
+			level = slog.LevelDebug
+		}
+		s.Logger.Log(r.Context(), level, "request", "request_id", info.id, "method", r.Method, "route", info.route,
+			"status", w.status, "duration_ms", time.Since(start).Milliseconds(),
+			"workspace_id", info.actor.WorkspaceID, "actor_id", info.actor.ID(), "key_id", info.actor.KeyID)
+		if aborted {
+			panic(http.ErrAbortHandler)
+		}
+	}()
+	s.dispatch(w, r)
+}
+
+func (s *server) dispatch(w http.ResponseWriter, r *http.Request) {
+	query, err := url.QueryUnescape(r.URL.RawQuery)
+	if err != nil || !cleanText(query) || !cleanText(r.URL.Path) {
+		s.writeError(w, r, domain.Invalid("the URL contains invalid characters"))
+		return
+	}
+	if handler, pattern := s.mux.Handler(r); pattern == "" {
+		// The mux answers in plain text; learn whether it is 404 or 405 and answer in JSON.
+		probe := &probeWriter{header: http.Header{}}
+		handler.ServeHTTP(probe, r)
+		if allow := probe.header.Get("Allow"); probe.status == http.StatusMethodNotAllowed {
+			w.Header().Set("Allow", allow)
+			s.writeError(w, r, domain.E(http.StatusMethodNotAllowed, domain.CodeInvalidRequest,
+				"%s is not supported here; use %s", r.Method, allow))
+			return
+		}
+		s.writeError(w, r, domain.E(http.StatusNotFound, domain.CodeNotFound, "there is no such endpoint"))
+		return
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+func cleanText(s string) bool { return utf8.ValidString(s) && !strings.ContainsRune(s, 0) }
+
+type errorBody struct {
+	Code      domain.Code    `json:"code"`
+	Message   string         `json:"message"`
+	Details   map[string]any `json:"details"`
+	RequestID string         `json:"request_id"`
+}
+
+func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
+	info := infoFrom(r.Context())
+	e := domain.AsError(err)
+	if e.Status < 400 || e.Status > 599 {
+		e = domain.Internal(err)
+	}
+	if e.Status >= 500 {
+		level := slog.LevelError
+		if r.Context().Err() != nil {
+			level = slog.LevelInfo // the client left; its cancelled query is not a fault
+		}
+		s.Logger.Log(r.Context(), level, "request failed", "request_id", info.id, "route", info.route, "code", string(e.Code), "error", err.Error())
+	}
+	s.sendError(w, info, e)
+}
+
+func (s *server) sendError(w http.ResponseWriter, info *requestInfo, e *domain.Error) {
+	if e.Status == http.StatusUnauthorized {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="ledgerforge"`)
+	}
+	body := errorBody{Code: e.Code, Message: e.Message, Details: e.Details, RequestID: info.id}
+	if body.Details == nil {
+		body.Details = map[string]any{}
+	}
+	if err := writeJSON(w, e.Status, map[string]errorBody{"error": body}); err != nil {
+		s.Logger.Error("error details could not be encoded", "request_id", info.id, "error", err.Error())
+		body.Details = map[string]any{}
+		_ = writeJSON(w, e.Status, map[string]errorBody{"error": body})
+	}
+}
+
+// recorder remembers the status for the log and for panic recovery.
+type recorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *recorder) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *recorder) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *recorder) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *recorder) Flush() { _ = http.NewResponseController(w.ResponseWriter).Flush() }
+
+type probeWriter struct {
+	header http.Header
+	status int
+}
+
+func (p *probeWriter) Header() http.Header         { return p.header }
+func (p *probeWriter) Write(b []byte) (int, error) { return len(b), nil }
+func (p *probeWriter) WriteHeader(status int)      { p.status = status }
