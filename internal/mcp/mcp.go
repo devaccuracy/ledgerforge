@@ -45,7 +45,7 @@ func New(o Options) http.Handler {
 	if o.Logger == nil {
 		o.Logger = slog.New(slog.DiscardHandler)
 	}
-	return mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+	return strictEnvelope(mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		actor, ok := o.Actor(r.Context())
 		if !ok {
 			return nil
@@ -65,7 +65,7 @@ func New(o Options) http.Handler {
 		// The Host check defends servers that trust the local machine. This endpoint needs a
 		// bearer key, which a rebinding page does not have, and often sits behind a local proxy.
 		DisableLocalhostProtection: true,
-	})
+	}))
 }
 
 type caller struct {
