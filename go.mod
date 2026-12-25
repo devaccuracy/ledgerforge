@@ -2,6 +2,8 @@ module github.com/devaccuracy/ledgerforge/v2
 
 go 1.26.0
 
+toolchain go1.26.12
+
 require (
 	github.com/google/jsonschema-go v0.4.3
 	github.com/jackc/pgx/v5 v5.14.0
