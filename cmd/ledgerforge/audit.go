@@ -151,6 +151,9 @@ func (a *app) verifyAll(ctx context.Context, workspace, anchorFile string) ([]wo
 			}
 		}
 	}
+	if len(reports) == 0 {
+		return nil, errors.New("there are no workspaces to check; is this the right database?")
+	}
 	return reports, nil
 }
 
