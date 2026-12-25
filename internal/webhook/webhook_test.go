@@ -580,3 +580,18 @@ func TestErrorsRevealNothingInternal(t *testing.T) {
 		t.Errorf("refused connection: %q", got)
 	}
 }
+
+func TestContentionIsUnavailable(t *testing.T) {
+	db := storetest.New(t)
+	f := newFixture(t, db)
+	f.endpoint("https://example.com/", "transfer.posted")
+	f.sql(`CREATE FUNCTION public.busy() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'busy' USING ERRCODE = '40001'; END $$`)
+	f.sql(`CREATE POLICY busy ON lf.webhook_endpoints AS RESTRICTIVE USING (public.busy())`)
+	_, list := f.svc.ListEndpoints(ctx, f.actor)
+	_, create := f.svc.CreateEndpoint(ctx, f.actor, domain.CreateWebhook{URL: "https://example.com/"})
+	for name, err := range map[string]error{"list": list, "create": create} {
+		if e := domain.AsError(err); e.Code != domain.CodeUnavailable || e.Status != http.StatusServiceUnavailable {
+			t.Errorf("%s: %d %v", name, e.Status, err)
+		}
+	}
+}

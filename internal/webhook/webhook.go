@@ -100,6 +100,9 @@ func checkRoom(ctx context.Context, tx pgx.Tx, ws string) error {
 	return nil
 }
 
+// wrap keeps client-safe errors and hides the rest.
+func wrap(err error) error { return domain.AsError(store.ClientError(err)) }
+
 const endpointColumns = `id, url, event_types, enabled, created_at`
 
 func scanEndpoint(row pgx.CollectableRow) (domain.WebhookEndpoint, error) {
@@ -165,7 +168,7 @@ func (s *Service) CreateEndpoint(ctx context.Context, a domain.Actor, in domain.
 		return err
 	})
 	if err != nil {
-		return domain.WebhookEndpoint{}, domain.AsError(err)
+		return domain.WebhookEndpoint{}, wrap(err)
 	}
 	return e, nil
 }
@@ -184,7 +187,7 @@ func (s *Service) ListEndpoints(ctx context.Context, a domain.Actor) ([]domain.W
 		return err
 	})
 	if err != nil {
-		return nil, domain.AsError(err)
+		return nil, wrap(err)
 	}
 	return out, nil
 }
@@ -228,7 +231,7 @@ func (s *Service) SetEndpointEnabled(ctx context.Context, a domain.Actor, id str
 		return journal(ctx, tx, a, EventUpdated, e)
 	})
 	if err != nil {
-		return domain.WebhookEndpoint{}, domain.AsError(err)
+		return domain.WebhookEndpoint{}, wrap(err)
 	}
 	return e, nil
 }
@@ -271,7 +274,7 @@ func (s *Service) ListDeliveries(ctx context.Context, a domain.Actor, endpointID
 		return err
 	})
 	if err != nil {
-		return domain.Page[domain.WebhookDelivery]{Data: []domain.WebhookDelivery{}}, domain.AsError(err)
+		return domain.Page[domain.WebhookDelivery]{Data: []domain.WebhookDelivery{}}, wrap(err)
 	}
 	if len(page.Data) > size {
 		page.Data = page.Data[:size]
@@ -322,7 +325,7 @@ func (s *Service) Redeliver(ctx context.Context, a domain.Actor, deliveryID stri
 		return err
 	})
 	if err != nil {
-		return domain.WebhookDelivery{}, domain.AsError(err)
+		return domain.WebhookDelivery{}, wrap(err)
 	}
 	return d, nil
 }
