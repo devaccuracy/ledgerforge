@@ -2774,7 +2774,7 @@ components:
             error:
               code: reference_conflict
               message: this reference was used for a different transfer
-              details: {}
+      description: The request body is over 1 MiB, or the response would be too large
               request_id: req_abc
     TooLarge:
       description: The body is over 1 MiB
