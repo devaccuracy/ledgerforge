@@ -748,6 +748,23 @@ func TestApprovalIsRecheckedWhenDecided(t *testing.T) {
 	f.must(err)
 	f.must(approve(human)) // the daily limit has no room for 120 more, but it was already charged
 	f.wantUsed(agent, "day", req.Now, "120/1")
+
+	// Rejecting only gives funds back, so a freeze of the requester or a halt does not stop it.
+	f.policy(agent, usd(func(r *domain.Rule) { r.ApprovalAbove = amt(100) }))
+	tr, _, err = f.submit(atTime(f.request(agent, 130), req.Now), domain.ModePost)
+	f.must(err)
+	freeze(agent, true)
+	_, err = f.s.HaltWorkspace(f.ctx, f.op, "")
+	f.must(err)
+	_, err = f.s.DecideApproval(f.ctx, human, tr.ApprovalID, domain.DecideApproval{})
+	f.must(err)
+	f.wantUsed(agent, "day", req.Now, "120/1")
+}
+
+// atTime moves a request to the same window as an earlier one.
+func atTime(r domain.AdmissionRequest, now time.Time) domain.AdmissionRequest {
+	r.Now = now
+	return r
 }
 
 func TestKeysAndAuthentication(t *testing.T) {
