@@ -1266,7 +1266,8 @@ paths:
         - Audit
       summary: Get receipts for a transfer
       description: 'One per sealed event of the transfer and its approval, in one page. While any is unsealed you
-        get `invalid_state` with `details.pending`; try again in a few seconds. Scope: `audit:read`.'
+        get `invalid_state` with `details.pending`; try again in a few seconds. A transfer with more than 200 events
+        or 4 MiB of payloads gets `payload_too_large`; use `ledgerforge audit export`. Scope: `audit:read`.'
       parameters:
         - name: id
           in: path
@@ -1304,6 +1305,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -3982,6 +3985,9 @@ components:
         public_key:
           type: string
           description: Base64 Ed25519. Get it once over a channel you trust and keep it.
+        sealing_stopped:
+          type: string
+          description: Why this server refuses to seal more events, because the stored chain went back or changed.
     Finding:
       type: object
       required:
@@ -4008,8 +4014,11 @@ components:
         - transfers_checked
         - events_checked
         - checkpoints_checked
+        - checkpoints_signed
+        - checkpoints_unsigned
         - pending
         - anchored
+        - anchored_seq
         - findings
         - checked_at
       properties:
@@ -4025,11 +4034,18 @@ components:
           type: integer
         checkpoints_checked:
           type: integer
+        checkpoints_signed:
+          type: integer
+        checkpoints_unsigned:
+          type: integer
         pending:
           type: integer
           description: Events that are not sealed yet. This is not a finding.
         anchored:
           type: boolean
+        anchored_seq:
+          type: integer
+          description: The newest event covered by a matching checkpoint of the anchor. 0 if there is none.
         findings:
           type: array
           items:
