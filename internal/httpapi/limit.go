@@ -1,14 +1,24 @@
 package httpapi
 
 import (
+	"crypto/sha256"
 	"math"
+	"net/netip"
 	"sync"
 	"time"
 )
 
+const (
+	maxBuckets = 100_000
+	maxKnown   = 10_000
+	overflow   = "\x00overflow" // not a key ID, a principal or an address
+)
+
 // limiter is a token bucket per key. It protects one process; it is not a spending control.
+// When its table is full, keys it does not know share one bucket.
 type limiter struct {
 	rate, burst float64
+	max         int
 	now         func() time.Time
 
 	mu      sync.Mutex
@@ -22,7 +32,7 @@ type bucket struct {
 }
 
 func newLimiter(rps float64) *limiter {
-	return &limiter{rate: rps, burst: math.Max(1, 2*rps), now: time.Now, buckets: map[string]*bucket{}}
+	return &limiter{rate: rps, burst: math.Max(1, 2*rps), max: maxBuckets, now: time.Now, buckets: map[string]*bucket{}}
 }
 
 // allow takes one token, or returns how long until there is one.
@@ -30,7 +40,7 @@ func (l *limiter) allow(key string) (time.Duration, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	if now.Sub(l.swept) > time.Minute {
+	if idle := now.Sub(l.swept); idle > time.Minute || len(l.buckets) >= l.max && idle > time.Second {
 		for k, b := range l.buckets {
 			if l.refill(b, now) >= l.burst {
 				delete(l.buckets, k)
@@ -39,6 +49,10 @@ func (l *limiter) allow(key string) (time.Duration, bool) {
 		l.swept = now
 	}
 	b := l.buckets[key]
+	if b == nil && len(l.buckets) >= l.max {
+		key = overflow
+		b = l.buckets[key]
+	}
 	if b == nil {
 		b = &bucket{tokens: l.burst, at: now}
 		l.buckets[key] = b
@@ -53,4 +67,71 @@ func (l *limiter) allow(key string) (time.Duration, bool) {
 
 func (l *limiter) refill(b *bucket, now time.Time) float64 {
 	return math.Min(l.burst, b.tokens+now.Sub(b.at).Seconds()*l.rate)
+}
+
+// refund gives back a token taken by allow.
+func (l *limiter) refund(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b := l.buckets[key]
+	if b == nil {
+		b = l.buckets[overflow]
+	}
+	if b != nil {
+		b.tokens = math.Min(l.burst, b.tokens+1)
+	}
+}
+
+// keySet remembers hashes of secrets that worked recently. It grants nothing: every request is
+// still authenticated. It only exempts working keys from the limit on failures, because many
+// clients can share one address behind a proxy.
+type keySet struct {
+	max  int
+	mu   sync.Mutex
+	keys map[[sha256.Size]byte]struct{}
+}
+
+func newKeySet(size int) *keySet {
+	return &keySet{max: size, keys: map[[sha256.Size]byte]struct{}{}}
+}
+
+func (s *keySet) has(secret string) bool {
+	h := sha256.Sum256([]byte(secret))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.keys[h]
+	return ok
+}
+
+func (s *keySet) add(secret string) {
+	h := sha256.Sum256([]byte(secret))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.keys) >= s.max {
+		clear(s.keys)
+	}
+	s.keys[h] = struct{}{}
+}
+
+func (s *keySet) remove(secret string) {
+	h := sha256.Sum256([]byte(secret))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.keys, h)
+}
+
+// clientAddress is the address of the connection. X-Forwarded-For is ignored, because anyone
+// can send it. An IPv6 client usually controls a whole /64, so that counts as one address.
+func clientAddress(remote string) string {
+	ap, err := netip.ParseAddrPort(remote)
+	if err != nil {
+		return "unknown"
+	}
+	addr := ap.Addr().Unmap().WithZone("")
+	if addr.Is6() {
+		if p, err := addr.Prefix(64); err == nil {
+			return p.String()
+		}
+	}
+	return addr.String()
 }

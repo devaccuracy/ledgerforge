@@ -50,28 +50,69 @@ func (s *server) isOperator(token string) bool {
 	return subtle.ConstantTimeCompare(got[:], s.operatorHash[:]) == 1
 }
 
-// authenticate turns credentials into an Actor. needWorkspace is false only for routes that
-// manage workspaces themselves.
-func (s *server) authenticate(ctx context.Context, h http.Header, needWorkspace bool) (domain.Actor, error) {
-	token, ok := bearer(h)
+// authenticate turns credentials into an Actor and charges the request to a rate limit.
+// needWorkspace is false only for routes that manage workspaces themselves.
+func (s *server) authenticate(w http.ResponseWriter, r *http.Request, needWorkspace bool) (domain.Actor, error) {
+	token, ok := bearer(r.Header)
 	if !ok {
-		return domain.Actor{}, unauthenticated()
-	}
-	workspaces, actAs := h.Values(headerWorkspace), h.Values(headerActAs)
-	if !s.isOperator(token) {
-		actor, err := s.Agents.Authenticate(ctx, token)
-		if err != nil {
+		if err := charge(w, s.failures, clientAddress(r.RemoteAddr)); err != nil {
 			return domain.Actor{}, err
 		}
-		if actor.Operator {
-			return domain.Actor{}, errors.New("an API key resolved to an operator")
-		}
-		if len(workspaces) > 0 || len(actAs) > 0 {
-			return actor, domain.Forbidden("%s and %s are only accepted with the operator token", headerWorkspace, headerActAs)
-		}
-		return actor, nil
+		return domain.Actor{}, unauthenticated()
 	}
+	if s.isOperator(token) {
+		actor, err := s.operator(r.Context(), r.Header, needWorkspace)
+		if err == nil {
+			err = s.checkRate(w, actor)
+		}
+		return actor, err
+	}
+	actor, err := s.authenticateKey(w, r, token)
+	if err != nil {
+		return domain.Actor{}, err
+	}
+	if actor.Operator {
+		return domain.Actor{}, errors.New("an API key resolved to an operator")
+	}
+	// Charged before the headers are checked, so that refused requests count too.
+	if err := s.checkRate(w, actor); err != nil {
+		return actor, err
+	}
+	if len(r.Header.Values(headerWorkspace)) > 0 || len(r.Header.Values(headerActAs)) > 0 {
+		return actor, domain.Forbidden("%s and %s are only accepted with the operator token", headerWorkspace, headerActAs)
+	}
+	return actor, nil
+}
 
+// authenticateKey looks the key up, and limits how often one address can make that fail. The
+// token is taken before the lookup and given back on success, so parallel guesses count too.
+func (s *server) authenticateKey(w http.ResponseWriter, r *http.Request, token string) (domain.Actor, error) {
+	if s.failures == nil {
+		return s.Agents.Authenticate(r.Context(), token)
+	}
+	address, known := clientAddress(r.RemoteAddr), s.known.has(token)
+	if !known {
+		if err := charge(w, s.failures, address); err != nil {
+			return domain.Actor{}, err
+		}
+	}
+	actor, err := s.Agents.Authenticate(r.Context(), token)
+	switch {
+	case domain.IsCode(err, domain.CodeUnauthenticated):
+		s.known.remove(token)
+		return actor, err
+	case !known:
+		s.failures.refund(address)
+	}
+	if err == nil && !known {
+		s.known.add(token)
+	}
+	return actor, err
+}
+
+// operator resolves the workspace and the person that the operator token acts for.
+func (s *server) operator(ctx context.Context, h http.Header, needWorkspace bool) (domain.Actor, error) {
+	workspaces, actAs := h.Values(headerWorkspace), h.Values(headerActAs)
 	operator := domain.Actor{Operator: true}
 	if len(workspaces) > 1 || len(actAs) > 1 {
 		return operator, domain.Invalid("%s and %s may each be sent once", headerWorkspace, headerActAs)

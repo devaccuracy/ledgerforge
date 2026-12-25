@@ -33,7 +33,8 @@ type Options struct {
 	Ready func(context.Context) error
 	// OperatorToken enables operator access. Tokens under MinOperatorToken are ignored.
 	OperatorToken string
-	// RateLimit is requests per second for each API key, with bursts of twice that. 0 disables it.
+	// RateLimit is requests per second for each API key, with bursts of twice that. Failed
+	// authentication has the same limit per client address. 0 disables both.
 	RateLimit float64
 	Logger    *slog.Logger
 	// MCP, if set, serves /mcp for authenticated callers, who are available from ActorFrom.
@@ -44,7 +45,9 @@ type server struct {
 	Options
 	operatorEnabled bool
 	operatorHash    [32]byte
-	limiter         *limiter
+	limiter         *limiter // per API key
+	failures        *limiter // failed authentication, per client address
+	known           *keySet
 	mux             *http.ServeMux
 }
 
@@ -58,7 +61,7 @@ func New(o Options) http.Handler {
 		s.operatorEnabled, s.operatorHash = true, sha256.Sum256([]byte(o.OperatorToken))
 	}
 	if o.RateLimit > 0 {
-		s.limiter = newLimiter(o.RateLimit)
+		s.limiter, s.failures, s.known = newLimiter(o.RateLimit), newLimiter(o.RateLimit), newKeySet(maxKnown)
 	}
 	for _, rt := range s.routes() {
 		s.mux.Handle(rt.method+" "+rt.path, s.route(rt))
@@ -170,11 +173,8 @@ func (s *server) route(rt route) http.Handler {
 		info.route = rt.path
 		c := &call{w: w, r: r, ctx: r.Context()}
 		if rt.access != accessPublic {
-			actor, err := s.authenticate(c.ctx, r.Header, rt.access == accessWorkspace)
+			actor, err := s.authenticate(w, r, rt.access == accessWorkspace)
 			info.actor = actor
-			if err == nil {
-				err = s.checkRate(w, actor)
-			}
 			if err == nil && rt.access == accessOperator && !actor.Operator {
 				err = domain.Forbidden("this endpoint needs the operator token")
 			}
@@ -193,14 +193,19 @@ func (s *server) route(rt route) http.Handler {
 }
 
 func (s *server) checkRate(w http.ResponseWriter, a domain.Actor) error {
-	if s.limiter == nil {
-		return nil
-	}
 	key := a.KeyID
 	if key == "" {
 		key = a.WorkspaceID + "/" + a.ID()
 	}
-	wait, ok := s.limiter.allow(key)
+	return charge(w, s.limiter, key)
+}
+
+// charge takes one token of key, or refuses. A nil limiter allows everything.
+func charge(w http.ResponseWriter, l *limiter, key string) error {
+	if l == nil {
+		return nil
+	}
+	wait, ok := l.allow(key)
 	if ok {
 		return nil
 	}
