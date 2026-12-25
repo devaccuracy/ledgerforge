@@ -1,0 +1,65 @@
+# Security model
+
+What LedgerForge enforces, where it enforces it, and what remains your job. Exact rules are in the
+[specification](spec.md). Report vulnerabilities as described in [SECURITY.md](../SECURITY.md).
+
+## Who is trusted
+
+| Party | Trusted with | Not trusted with |
+| --- | --- | --- |
+| An agent's key | Proposing transfers within its policy | Its own limits, approvals, or telling the truth about its reasons |
+| A service or human key | What its scopes allow | Other workspaces, or approving requests from its own delegation tree |
+| The operator token | Every workspace in the deployment | Moving money anonymously: it has to act for a named person |
+| Whoever can write to PostgreSQL | Everything | Rewriting history unnoticed, but only if you keep checkpoints elsewhere |
+
+## What is enforced
+
+| Threat | Control |
+| --- | --- |
+| A prompt-injected agent tries to drain an account | Limits, allowed accounts and approvals are checked in the ledger's own transaction. Nothing the agent says changes them |
+| Many small payments, or many requests at once | Budgets are charged per asset over all legs, under row locks, so concurrent payments cannot share the last of a budget |
+| Creating child agents to get more budget | Children can only narrow authority, and every payment is charged to all ancestors |
+| An agent approves its own payment | Agents cannot hold `approvals:decide`, and deciders must come from another delegation tree |
+| A payment continues after a freeze | Freezing waits for payments already being committed, then blocks new ones, captures and approvals |
+| A retry pays twice | References are unique per workspace and settled by a database constraint |
+| One customer reads another's data | Every query filters by workspace, and PostgreSQL row-level security applies it again |
+| A stolen database backup is used to log in | Only SHA-256 hashes of 256-bit random secrets are stored |
+| Webhooks are pointed at internal services | Addresses are checked when connecting, after DNS, and redirects are not followed |
+| History is edited | Append-only tables, a hash chain, signed checkpoints, and a verifier that replays every entry |
+
+## The audit trail
+
+It is **tamper-evident, not tamper-proof**, and how much it can show depends on what you keep outside the database.
+
+| Someone with | can | and is caught by |
+| --- | --- | --- |
+| The API, any credential | Not change history at all | |
+| Write access to PostgreSQL | Edit rows | `ledgerforge verify`, if the edit does not match the events and the chain |
+| The same, with care | Rewrite an event and everything after it, then let the server seal and sign the result | Only a checkpoint exported earlier |
+| The same | Delete the newest history | Only a checkpoint exported after it |
+
+**A signing key does not protect you from someone who can write to the database.** The server signs what it finds there.
+Signatures let others check receipts. Exported checkpoints are what make a rewrite visible, so keep them where the
+database's administrators cannot reach them:
+
+```sh
+ledgerforge audit export > checkpoints-$(date +%F).json
+ledgerforge verify --anchor checkpoints-2026-12-25.json
+```
+
+An anchor covers events up to its newest checkpoint. Later events, and events not sealed yet (normally a second or two),
+are not covered until the next export. A receipt that a counterparty already holds is evidence too: it stops matching
+if that history is rewritten.
+
+Verification proves that the records are consistent. It cannot prove that a bank payment happened or that a business
+decision was right.
+
+## Your job
+
+- Run the API behind TLS, and keep PostgreSQL and the operator token private.
+- Export checkpoints on a schedule, at least daily, and store them under separate control.
+- Set `LF_SIGNING_KEY` if others will check your receipts, and keep a copy of it outside the database's backups.
+- Give each agent its own key. Give approval to people or services that agents cannot reach.
+- Treat names, descriptions, metadata and agent reasons as untrusted text wherever you show them, above all when you
+  pass them to another model.
+- Check webhook signatures and deduplicate by event ID, because a delivery can arrive twice.
