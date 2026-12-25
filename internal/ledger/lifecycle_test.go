@@ -12,7 +12,7 @@ import (
 )
 
 func (e *env) capture(id string, keepOpen bool, legs ...domain.LegAmount) (domain.Transfer, error) {
-	return e.svc.CaptureTransfer(e.ctx, e.actor, id, domain.CaptureTransfer{Legs: legs, KeepOpen: keepOpen})
+	return e.svc.CaptureTransfer(e.ctx, e.actor, id, domain.CaptureTransfer{Reference: store.NewID("cap"), Legs: legs, KeepOpen: keepOpen})
 }
 
 func (e *env) reverse(id string, legs ...domain.LegAmount) (domain.Transfer, error) {
@@ -34,6 +34,17 @@ func (e *env) eventTypes(id string) string {
 	var out string
 	must(e, e.db.Pool.QueryRow(e.ctx, `SELECT string_agg(type, ' ' ORDER BY id) FROM lf.events WHERE subject_id = $1`, id).Scan(&out))
 	return out
+}
+
+// deniedInTx counts the denials stored together with a failed transfer.
+func (e *env) deniedInTx(want int) {
+	e.Helper()
+	var n int
+	must(e, e.db.Pool.QueryRow(e.ctx, `SELECT count(*) FROM lf.admissions a JOIN lf.transfers t ON t.id = a.transfer_id
+		WHERE a.decision = 'denied' AND t.status = 'failed' AND t.failure_code = a.code`).Scan(&n))
+	if n != want {
+		e.Errorf("%d recorded denials match a failed transfer, want %d", n, want)
+	}
 }
 
 func TestCaptureAndRelease(t *testing.T) {
@@ -318,7 +329,12 @@ func TestScheduled(t *testing.T) {
 	e.balances(src, "100", "100", "0")
 	e.runDue(0)
 
-	e.exec(`UPDATE lf.principals SET status = 'revoked' WHERE id = $1`, child.Principal.ID)
+	e.fake.authority = func(a domain.Actor) (domain.Actor, error) {
+		if a.Principal.ID == child.Principal.ID {
+			return domain.Actor{}, domain.Denied(domain.CodePolicyDenied, "revoked")
+		}
+		return a, nil
+	}
 	e.fake.set(func(r domain.AdmissionRequest) domain.PolicyOutcome {
 		if r.Actor.Principal.ID != e.actor.Principal.ID || len(r.Actor.Principal.Scopes) == 0 {
 			t.Errorf("executed as %+v, want the initiator", r.Actor)
@@ -352,9 +368,7 @@ func TestScheduled(t *testing.T) {
 			t.Errorf("transfer %s: %s %s, want failed %s", id, got.Status, got.FailureCode, code)
 		}
 	}
-	if len(e.fake.denials) != 2 {
-		t.Errorf("recorded %d denials, want 2", len(e.fake.denials))
-	}
+	e.deniedInTx(2)
 	e.balances(src, "90", "67", "0")
 
 	// A failed scheduled transfer keeps its reference.

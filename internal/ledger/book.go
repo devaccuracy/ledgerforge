@@ -22,6 +22,7 @@ const (
 type position struct {
 	id      string
 	asset   string
+	scale   int
 	status  domain.AccountStatus
 	floor   *domain.Amount
 	counter domain.Balances
@@ -47,7 +48,7 @@ type book struct {
 // loadBook reads accounts. With lock it takes their row locks in ID order, which is the last
 // step of the lock order, and the values stay true until commit.
 func loadBook(ctx context.Context, tx pgx.Tx, workspaceID string, ids []string, lock bool) (*book, error) {
-	sql := `SELECT id, asset, status, floor, posted_debits, posted_credits, held_debits, held_credits
+	sql := `SELECT id, asset, (SELECT scale FROM lf.assets s WHERE s.workspace_id = $1 AND s.code = asset), status, floor, posted_debits, posted_credits, held_debits, held_credits
 		FROM lf.accounts WHERE workspace_id = $1 AND id = ANY($2) ORDER BY id`
 	if lock {
 		sql += ` FOR NO KEY UPDATE`
@@ -59,7 +60,7 @@ func loadBook(ctx context.Context, tx pgx.Tx, workspaceID string, ids []string, 
 	list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (*position, error) {
 		var p position
 		c := &p.counter
-		err := row.Scan(&p.id, &p.asset, &p.status, &p.floor, &c.PostedDebits, &c.PostedCredits, &c.HeldDebits, &c.HeldCredits)
+		err := row.Scan(&p.id, &p.asset, &p.scale, &p.status, &p.floor, &c.PostedDebits, &c.PostedCredits, &c.HeldDebits, &c.HeldCredits)
 		c.Derive()
 		return &p, err
 	})
@@ -124,7 +125,9 @@ func (b *book) debitLegs(t *domain.Transfer, legNos []int, bucket string, at tim
 		if p.floor != nil && p.counter.Available.Cmp(*p.floor) < 0 {
 			available := before[p.id]
 			return domain.E(http.StatusUnprocessableEntity, domain.CodeInsufficientFunds,
-				"account %s does not have enough available funds", p.id).
+				"account %s has %s available, and this transfer takes %s, which would leave less than its floor of %s", p.id,
+				formatAmount(available, p.scale, p.asset), formatAmount(available.Sub(p.counter.Available), p.scale, p.asset),
+				formatAmount(*p.floor, p.scale, p.asset)).
 				With("account_id", p.id).
 				With("available", available.String()).
 				With("requested", available.Sub(p.counter.Available).String()).

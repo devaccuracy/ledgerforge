@@ -11,8 +11,6 @@ import (
 	"github.com/devaccuracy/ledgerforge/v2/internal/store"
 )
 
-const eventAssetCreated = "asset.created"
-
 func scanAsset(row pgx.CollectableRow) (domain.Asset, error) {
 	var a domain.Asset
 	err := row.Scan(&a.Code, &a.Scale, &a.CreatedAt)
@@ -38,7 +36,7 @@ func (s *Service) PutAsset(ctx context.Context, a domain.Actor, code string, sca
 			return err
 		}
 		if tag.RowsAffected() == 1 {
-			_, err := store.Append(ctx, tx, a.WorkspaceID, eventAssetCreated, code, a.ID(), asset)
+			_, err := store.Append(ctx, tx, a.WorkspaceID, store.EventAssetCreated, code, a.ID(), asset)
 			return err
 		}
 		rows, err := tx.Query(ctx, `SELECT code, scale, created_at FROM lf.assets WHERE workspace_id = $1 AND code = $2`, a.WorkspaceID, code)

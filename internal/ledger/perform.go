@@ -1,11 +1,9 @@
 package ledger
 
 import (
-	"cmp"
 	"context"
+	"errors"
 	"net/http"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -120,42 +118,33 @@ func (s *Service) tryPerform(ctx context.Context, tx pgx.Tx, a domain.Actor, dra
 // admit asks for a decision on every draft, by draft position. Scheduled transfers are admitted
 // when they execute; until then only a freeze or a halt stops them from being accepted.
 func (s *Service) admit(ctx context.Context, tx pgx.Tx, a domain.Actor, drafts []*draft, now time.Time) ([]domain.Admission, error) {
-	order := make([]int, len(drafts))
-	for i := range order {
-		order[i] = i
-	}
-	if len(drafts) > 1 {
-		// Batches that touch the same budgets in a different order would deadlock on them.
-		assets := make([]string, len(drafts))
-		for i, d := range drafts {
-			assets[i] = assetKey(d.t.Legs)
+	requests := make([]domain.AdmissionRequest, len(drafts))
+	var charged []domain.AdmissionRequest
+	for i, d := range drafts {
+		requests[i] = d.request(a, now)
+		if !d.scheduled() {
+			charged = append(charged, requests[i])
 		}
-		slices.SortStableFunc(order, func(i, j int) int { return cmp.Compare(assets[i], assets[j]) })
+	}
+	// Admit locks one transfer's budgets in order; only several transfers need them all up front.
+	if len(charged) > 1 {
+		if err := s.admitter.LockBudgets(ctx, tx, charged); err != nil {
+			return nil, err
+		}
 	}
 	admissions := make([]domain.Admission, len(drafts))
-	for _, i := range order {
-		d := drafts[i]
-		req := d.request(a, now)
+	for i, d := range drafts {
 		var err error
 		if d.scheduled() {
-			err = s.checkStopped(ctx, tx, req)
+			err = s.checkStopped(ctx, tx, requests[i])
 		} else {
-			admissions[i], err = s.admitter.Admit(ctx, tx, req)
+			admissions[i], err = s.admitter.Admit(ctx, tx, requests[i])
 		}
 		if err != nil {
-			return nil, atIndex(refuse(req, err), d.index)
+			return nil, atIndex(refuse(requests[i], err), d.index)
 		}
 	}
 	return admissions, nil
-}
-
-func assetKey(legs []domain.Leg) string {
-	var assets []string
-	for _, l := range legs {
-		assets = append(assets, l.Asset)
-	}
-	slices.Sort(assets)
-	return strings.Join(slices.Compact(assets), " ")
 }
 
 func (s *Service) checkStopped(ctx context.Context, q domain.Querier, req domain.AdmissionRequest) error {
@@ -191,6 +180,9 @@ func (d *draft) apply(b *book, decision domain.Decision, now time.Time) error {
 		t.Status, t.SettledAt, bucket = domain.StatusPosted, &now, posted
 	}
 	if err := b.debitLegs(t, d.legNos, bucket, t.EffectiveAt); err != nil {
+		if e, ok := errors.AsType[*domain.Error](err); ok && e.Code == domain.CodeInsufficientFunds && t.Status == domain.StatusAwaitingApproval {
+			e.Message += ". This transfer needs approval, and waiting for it reserves the funds, so every source must already have them; money that arrives through another leg does not count"
+		}
 		return err
 	}
 	if t.Status == domain.StatusPosted {

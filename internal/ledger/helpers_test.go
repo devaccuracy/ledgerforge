@@ -3,6 +3,7 @@ package ledger_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -25,12 +26,19 @@ type fakeAdmitter struct {
 	mu        sync.Mutex
 	decide    func(domain.AdmissionRequest) domain.PolicyOutcome
 	settleErr error
-	ttl       time.Duration
+	broken    map[string]bool // transfers whose admission fails with an internal error
+	// authority replaces the scopes a principal has now; an error means it has none.
+	authority func(domain.Actor) (domain.Actor, error)
+	// releaseErr is what CheckRelease answers to anyone but the workspace's main actor.
+	releaseErr error
+	main       string
+	ttl        time.Duration
 
 	admitted []domain.AdmissionRequest
 	denials  []recordedDenial
 	releases []recordedRelease
 	closed   []domain.ApprovalStatus
+	budgets  [][]domain.AdmissionRequest // LockBudgets calls
 }
 
 type recordedDenial struct {
@@ -77,7 +85,11 @@ func (f *fakeAdmitter) Admit(ctx context.Context, tx pgx.Tx, req domain.Admissio
 	o, _ := f.Preview(ctx, tx, req)
 	f.mu.Lock()
 	f.admitted = append(f.admitted, req)
+	broken := f.broken[req.TransferID]
 	f.mu.Unlock()
+	if broken {
+		return domain.Admission{}, errors.New("cannot read the policy")
+	}
 	if o.Decision == domain.DecisionDenied {
 		return domain.Admission{}, domain.Denied(o.Code, "%s", o.Message)
 	}
@@ -108,6 +120,46 @@ func (f *fakeAdmitter) RecordDenial(_ context.Context, req domain.AdmissionReque
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.denials = append(f.denials, recordedDenial{req, denial})
+	return nil
+}
+
+func (f *fakeAdmitter) RecordDenialTx(ctx context.Context, tx pgx.Tx, req domain.AdmissionRequest, denial *domain.Error) error {
+	if req.Actor.Principal.ID == "" {
+		return errors.New("a denial needs a principal")
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO lf.admissions (id, workspace_id, principal_id, transfer_id, reference, decision, code)
+		VALUES ($1, $2, $3, $4, $5, 'denied', $6)`, store.NewID(store.PrefixAdmission), req.Actor.WorkspaceID,
+		req.Actor.Principal.ID, req.TransferID, req.Reference, denial.Code)
+	return err
+}
+
+func (f *fakeAdmitter) Authority(ctx context.Context, tx pgx.Tx, workspaceID, principalID string) (domain.Actor, error) {
+	a := domain.Actor{WorkspaceID: workspaceID, Principal: domain.Principal{ID: principalID}}
+	if err := tx.QueryRow(ctx, `SELECT scopes FROM lf.principals WHERE workspace_id = $1 AND id = $2`, workspaceID, principalID).
+		Scan(&a.Principal.Scopes); err != nil {
+		return a, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.authority != nil {
+		return f.authority(a)
+	}
+	return a, nil
+}
+
+func (f *fakeAdmitter) LockBudgets(_ context.Context, _ pgx.Tx, reqs []domain.AdmissionRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.budgets = append(f.budgets, reqs)
+	return nil
+}
+
+func (f *fakeAdmitter) CheckRelease(_ context.Context, _ pgx.Tx, _ domain.Transfer, a domain.Actor) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if a.Principal.ID != f.main {
+		return f.releaseErr
+	}
 	return nil
 }
 
@@ -149,6 +201,7 @@ func newEnv(t testing.TB) *env {
 	e := &env{TB: t, ctx: context.Background(), db: db, fake: &fakeAdmitter{db: db}, ws: storetest.Workspace(t, db)}
 	e.svc = ledger.New(db, e.fake)
 	e.actor = storetest.Actor(t, db, e.ws, domain.PrincipalService, nil, domain.ScopeAll)
+	e.fake.main = e.actor.Principal.ID
 	t.Cleanup(func() { assertBooks(t, db) })
 	return e
 }
@@ -275,6 +328,10 @@ func assertBooks(t testing.TB, db *store.DB) {
 			SELECT t.id FROM lf.transfers t LEFT JOIN LATERAL (SELECT payload FROM lf.events
 				WHERE subject_id = t.id AND subject_type = 'transfer' ORDER BY id DESC LIMIT 1) e ON true
 			WHERE e.payload->>'status' IS DISTINCT FROM t.status`,
+		"entry has neither its transfer's time nor its event's": `
+			SELECT e.id::text FROM lf.entries e JOIN lf.transfers t ON t.id = e.transfer_id
+			WHERE e.effective_at <> t.effective_at AND NOT EXISTS (SELECT 1 FROM lf.events v
+				WHERE v.subject_type = 'transfer' AND v.subject_id = t.id AND v.occurred_at = e.effective_at)`,
 	}
 	for problem, sql := range checks {
 		rows, err := db.Pool.Query(context.Background(), sql)

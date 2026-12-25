@@ -244,33 +244,51 @@ func newDraft(a domain.Actor, reference string, now time.Time) *draft {
 // requested leg amounts instead of the resulting legs: "everything left" resolves differently
 // once the reversal has happened, and a retry must still match.
 func fingerprint(t *domain.Transfer, reversal []domain.LegAmount) []byte {
-	h := sha256.New()
-	put := func(fields ...string) {
-		for _, f := range fields {
-			var n [8]byte
-			binary.BigEndian.PutUint64(n[:], uint64(len(f)))
-			h.Write(n[:])
-			h.Write([]byte(f))
-		}
-	}
+	var p printer
 	at := func(t *time.Time) string {
 		if t == nil {
 			return ""
 		}
 		return strconv.FormatInt(t.UnixMicro(), 10)
 	}
-	put("ledgerforge.transfer.v1", string(t.Kind), string(t.Mode), t.ReversesID, t.InitiatedBy, at(t.ExecuteAt), at(t.ExpiresAt))
+	p.put("ledgerforge.transfer.v1", string(t.Kind), string(t.Mode), t.ReversesID, t.InitiatedBy, at(t.ExecuteAt), at(t.ExpiresAt))
 	if t.Kind == domain.TransferKindReversal {
-		legs := slices.SortedFunc(slices.Values(reversal), func(a, b domain.LegAmount) int { return a.Leg - b.Leg })
-		for _, l := range legs {
-			put(strconv.Itoa(l.Leg), l.Amount.String())
-		}
+		p.putLegs(reversal)
 	} else {
 		for _, l := range t.Legs {
-			put(l.Source, l.Destination, l.Asset, l.Amount.String())
+			p.put(l.Source, l.Destination, l.Asset, l.Amount.String())
 		}
 	}
-	return h.Sum(nil)
+	return p.sum()
+}
+
+// captureFingerprint identifies what a capture asked for. No legs means everything still held.
+func captureFingerprint(in domain.CaptureTransfer) []byte {
+	var p printer
+	p.put("ledgerforge.capture.v1", strconv.FormatBool(in.KeepOpen))
+	p.putLegs(in.Legs)
+	return p.sum()
+}
+
+// printer hashes a list of fields, each preceded by its length so that no two lists collide.
+type printer struct{ data []byte }
+
+func (p *printer) put(fields ...string) {
+	for _, f := range fields {
+		p.data = binary.BigEndian.AppendUint64(p.data, uint64(len(f)))
+		p.data = append(p.data, f...)
+	}
+}
+
+func (p *printer) putLegs(legs []domain.LegAmount) {
+	for _, l := range slices.SortedFunc(slices.Values(legs), func(a, b domain.LegAmount) int { return a.Leg - b.Leg }) {
+		p.put(strconv.Itoa(l.Leg), l.Amount.String())
+	}
+}
+
+func (p *printer) sum() []byte {
+	sum := sha256.Sum256(p.data)
+	return sum[:]
 }
 
 func hashIntent(i *domain.Intent) string {

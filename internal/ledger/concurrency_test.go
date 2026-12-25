@@ -186,7 +186,7 @@ func TestConcurrentMix(t *testing.T) {
 			case 2, 3:
 				got, _, err = e.svc.CreateTransfer(ctx, e.actor, hold(src, dst, amount))
 			case 4:
-				_, err = e.svc.CaptureTransfer(ctx, e.actor, pick(), domain.CaptureTransfer{Legs: []domain.LegAmount{leg(0, amount/2+1)}, KeepOpen: rand.IntN(2) == 0})
+				_, err = e.svc.CaptureTransfer(ctx, e.actor, pick(), domain.CaptureTransfer{Legs: []domain.LegAmount{leg(0, amount/2+1)}, KeepOpen: rand.IntN(2) == 0, Reference: store.NewID("cap")})
 			case 5:
 				_, err = e.svc.ReleaseTransfer(ctx, e.actor, pick())
 			case 6:

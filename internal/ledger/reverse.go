@@ -117,8 +117,12 @@ func fillReversal(ctx context.Context, tx pgx.Tx, workspaceID string, d *draft, 
 	}
 	for i, l := range original.Legs {
 		if requested[i].Cmp(left[i]) > 0 {
+			scale, err := assetScale(ctx, tx, workspaceID, l.Asset)
+			if err != nil {
+				return err
+			}
 			return domain.E(http.StatusUnprocessableEntity, domain.CodeReversalExceedsPosted,
-				"leg %d has %s left to reverse, less than the %s requested", i, left[i], requested[i]).
+				"leg %d has %s left to reverse, less than the %s requested", i, formatAmount(left[i], scale, l.Asset), formatAmount(requested[i], scale, l.Asset)).
 				With("leg", i).With("remaining", left[i].String()).With("requested", requested[i].String())
 		}
 		if requested[i].Sign() > 0 {
