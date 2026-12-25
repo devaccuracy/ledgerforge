@@ -224,16 +224,19 @@ capture belongs to a principal, so the audit trail always names one.
 Same credential, scopes and policy as HTTP, by calling the same services. Read tools: whoami with
 remaining budget, find accounts, get account, list and get transfers, explain a transfer (its legs,
 policy decision, approval and events), list approvals, audit status. Write tools appear only with
-`transfers:write`: preview, create, capture, release, reverse. Creating **requires** a rationale.
-Every refusal returns the code, message and details, plus a sentence on what the agent can do next.
+`transfers:write`: preview, create, capture, release, reverse. Creating **requires** a rationale,
+and capturing always requires a reference. Every refusal returns the code, message and details, plus a
+sentence on what the agent can do next.
 There is no approve tool: an agent must not be able to approve.
 
 ## Configuration
 
 Environment only: `LF_DATABASE_URL` (required), `LF_LISTEN` (`:8420`), `LF_OPERATOR_TOKEN`,
-`LF_SIGNING_KEY` (base64 Ed25519 seed), `LF_MAX_CONNS`, `LF_LOG_LEVEL`, `LF_MCP_ENABLED` (`true`),
-`LF_WEBHOOK_ALLOW_PRIVATE`, `LF_RATE_LIMIT_RPS`. `ledgerforge serve` migrates, serves HTTP and runs
-the workers. `--no-workers` and `ledgerforge worker` split them.
+`LF_SIGNING_KEY` (base64 Ed25519 seed), `LF_TRUSTED_KEYS` (comma-separated base64 Ed25519 public keys
+that `verify` and `receipt verify` also accept, such as keys retired by rotation), `LF_MAX_CONNS`,
+`LF_LOG_LEVEL`, `LF_MCP_ENABLED` (`true`), `LF_WEBHOOK_ALLOW_PRIVATE`, `LF_RATE_LIMIT_RPS` (per API key,
+and per client address for failed authentication; unset or 0 disables both).
+`ledgerforge serve` migrates, serves HTTP and runs the workers. `--no-workers` and `ledgerforge worker` split them.
 
 ## CLI
 

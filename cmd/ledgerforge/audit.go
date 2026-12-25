@@ -210,11 +210,20 @@ func (l *stringList) Set(s string) error { *l = append(*l, s); return nil }
 func (a *app) receiptVerify(_ context.Context, args []string) error {
 	fs := flag.NewFlagSet("receipt verify", flag.ContinueOnError)
 	var keys stringList
-	fs.Var(&keys, "public-key", "base64 Ed25519 key you trust, from public_key in /v2/audit/status; may be repeated")
+	fs.Var(&keys, "public-key", "base64 Ed25519 key you trust, from public_key in /v2/audit/status; may be repeated, and adds to LF_TRUSTED_KEYS")
 	files, err := a.parse(fs, args, 1)
 	if err != nil {
 		return err
 	}
+	trusted, err := parseKeys(keys)
+	if err != nil {
+		return fmt.Errorf("--public-key: %w", err)
+	}
+	fromEnv, err := parseKeys(splitList(a.getenv("LF_TRUSTED_KEYS")))
+	if err != nil {
+		return fmt.Errorf("LF_TRUSTED_KEYS: %w", err)
+	}
+	trusted = append(trusted, fromEnv...)
 	var data []byte
 	if files[0] == "-" {
 		data, err = io.ReadAll(a.stdin)
@@ -230,7 +239,7 @@ func (a *app) receiptVerify(_ context.Context, args []string) error {
 	}
 	failed := 0
 	for i, raw := range receipts {
-		r, err := checkReceipt(raw, keys)
+		r, err := checkReceipt(raw, trusted)
 		if err != nil {
 			failed++
 			fmt.Fprintf(a.stdout, "receipt %d: NOT VERIFIED: %v\n", i+1, err)
@@ -239,8 +248,8 @@ func (a *app) receiptVerify(_ context.Context, args []string) error {
 		fmt.Fprintf(a.stdout, "receipt %d: verified: event %s (%s) of %s at %s\n", i+1, r.Event.ID, r.Event.Type, r.Event.SubjectID, r.Event.OccurredAt.Format("2006-01-02T15:04:05Z07:00"))
 	}
 	if failed > 0 {
-		if len(keys) == 0 {
-			fmt.Fprintln(a.stderr, "No --public-key was given, so no signature can be trusted.")
+		if len(trusted) == 0 {
+			fmt.Fprintln(a.stderr, "Neither --public-key nor LF_TRUSTED_KEYS was given, so no signature can be trusted.")
 		}
 		return fmt.Errorf("%d of %d receipt(s) failed", failed, len(receipts))
 	}

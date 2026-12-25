@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/devaccuracy/ledgerforge/v2/internal/httpapi"
 )
@@ -16,6 +17,7 @@ type config struct {
 	listen              string
 	operatorToken       string
 	signingKey          string
+	trustedKeys         []string // base64 Ed25519 public keys
 	maxConns            int32
 	logLevel            slog.Level
 	mcpEnabled          bool
@@ -29,6 +31,7 @@ func loadConfig(getenv func(string) string) (config, error) {
 		listen:        getenv("LF_LISTEN"),
 		operatorToken: getenv("LF_OPERATOR_TOKEN"),
 		signingKey:    getenv("LF_SIGNING_KEY"),
+		trustedKeys:   splitList(getenv("LF_TRUSTED_KEYS")),
 		mcpEnabled:    true,
 	}
 	var errs []error
@@ -70,4 +73,15 @@ func loadConfig(getenv func(string) string) (config, error) {
 		c.rateLimit = f
 	}
 	return c, errors.Join(errs...)
+}
+
+// splitList reads a comma-separated list, ignoring spaces and empty items.
+func splitList(s string) []string {
+	var out []string
+	for item := range strings.SplitSeq(s, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }

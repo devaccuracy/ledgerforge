@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/devaccuracy/ledgerforge/v2/internal/domain"
@@ -61,12 +60,7 @@ func (a *app) agentCreate(ctx context.Context, args []string) error {
 	if *expires < 0 {
 		return usageError("--expires-in must not be negative")
 	}
-	in := domain.CreatePrincipal{Kind: domain.PrincipalKind(*kind), Name: *name, ParentID: *parent}
-	for scope := range strings.SplitSeq(*scopes, ",") {
-		if scope = strings.TrimSpace(scope); scope != "" {
-			in.Scopes = append(in.Scopes, scope)
-		}
-	}
+	in := domain.CreatePrincipal{Kind: domain.PrincipalKind(*kind), Name: *name, ParentID: *parent, Scopes: splitList(*scopes)}
 	if *policyFile != "" {
 		data, err := os.ReadFile(*policyFile)
 		if err != nil {
