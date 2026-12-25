@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -70,17 +71,10 @@ func (s *Service) ListEvents(ctx context.Context, a domain.Actor, f domain.Event
 	if err := a.Require(domain.ScopeAuditRead); err != nil {
 		return page, err
 	}
-	exact, prefix := f.Type, ""
-	if p, ok := strings.CutSuffix(f.Type, ".*"); ok {
-		exact, prefix = "", p+"."
-	}
 	size := f.Size()
+	query, args := eventQuery(a.WorkspaceID, f, size+1)
 	err := s.db.ReadWorkspace(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT `+eventColumns+` FROM lf.events
-			WHERE workspace_id = $1 AND ($2 = '' OR id < $2) AND ($3 = '' OR type = $3)
-			  AND ($4 = '' OR starts_with(type, $4)) AND ($5 = '' OR subject_id = $5) AND ($6 = '' OR actor_id = $6)
-			ORDER BY id DESC LIMIT $7`,
-			a.WorkspaceID, f.Cursor, exact, prefix, f.SubjectID, f.ActorID, size+1)
+		rows, err := tx.Query(ctx, query, args...)
 		if err != nil {
 			return err
 		}
@@ -95,6 +89,38 @@ func (s *Service) ListEvents(ctx context.Context, a domain.Actor, f domain.Event
 		page.NextCursor = page.Data[size-1].ID
 	}
 	return page, nil
+}
+
+// eventQuery contains only the filters that are given, so that PostgreSQL can always choose the
+// index for them. A type prefix takes the newest events of each type of the workspace, of which
+// there are few, because no index has the events of several types in order. Writing
+// "type =" as a range and ordering by it too makes PostgreSQL use events_by_type.
+func eventQuery(workspaceID string, f domain.EventFilter, limit int) (string, []any) {
+	args := []any{workspaceID, limit}
+	where := "workspace_id = $1"
+	add := func(condition, value string) {
+		if value != "" {
+			args = append(args, value)
+			where += fmt.Sprintf(" AND "+condition, len(args))
+		}
+	}
+	add("id < $%d", f.Cursor)
+	add("subject_id = $%d", f.SubjectID)
+	add("actor_id = $%d", f.ActorID)
+	prefix, isPrefix := strings.CutSuffix(f.Type, "*")
+	if isPrefix = isPrefix && strings.HasSuffix(prefix, "."); !isPrefix {
+		add("type = $%d", f.Type)
+		return `SELECT ` + eventColumns + ` FROM lf.events WHERE ` + where + ` ORDER BY id DESC LIMIT $2`, args
+	}
+	args = append(args, prefix)
+	return fmt.Sprintf(`WITH RECURSIVE types AS (
+			(SELECT type FROM lf.events WHERE workspace_id = $1 ORDER BY type LIMIT 1)
+			UNION ALL
+			SELECT (SELECT e.type FROM lf.events e WHERE e.workspace_id = $1 AND e.type > t.type ORDER BY e.type LIMIT 1)
+			FROM types t WHERE t.type IS NOT NULL)
+		SELECT e.* FROM types t CROSS JOIN LATERAL (
+			SELECT %s FROM lf.events WHERE %s AND type >= t.type AND type <= t.type ORDER BY type, id DESC LIMIT $2) e
+		WHERE starts_with(t.type, $%d) ORDER BY e.id DESC LIMIT $2`, eventColumns, where, len(args)), args
 }
 
 func (s *Service) ListCheckpoints(ctx context.Context, a domain.Actor, o domain.ListOptions) (domain.Page[domain.Checkpoint], error) {
