@@ -34,13 +34,14 @@ It is **tamper-evident, not tamper-proof**, and how much it can show depends on 
 | Someone with | can | and is caught by |
 | --- | --- | --- |
 | The API, any credential | Not change history at all | |
-| Write access to PostgreSQL | Edit rows | `ledgerforge verify`, if the edit does not match the events and the chain |
+| Write access to PostgreSQL | Edit recorded money, authority or decisions | `ledgerforge verify`, which compares them with the events. The [specification](spec.md#audit) lists what it does not compare |
 | The same, with care | Rewrite an event and everything after it, then let the server seal and sign the result | Only a checkpoint exported earlier |
 | The same | Delete the newest history | Only a checkpoint exported after it |
+| The same | Add a false change with a matching new event | Nothing here. It looks like any other change, so compare the ledger with your bank and review the event log |
 
 **A signing key does not protect you from someone who can write to the database.** The server signs what it finds there.
-Signatures let others check receipts. Exported checkpoints are what make a rewrite visible, so keep them where the
-database's administrators cannot reach them:
+Signatures let others check receipts. Exported checkpoints are what make a rewrite of old history visible, so keep them
+where the database's administrators cannot reach them:
 
 ```sh
 ledgerforge audit export > checkpoints-$(date +%F).json
@@ -60,6 +61,8 @@ decision was right.
 - Export checkpoints on a schedule, at least daily, and store them under separate control.
 - Set `LF_SIGNING_KEY` if others will check your receipts, and keep a copy of it outside the database's backups.
 - Give each agent its own key. Give approval to people or services that agents cannot reach.
+- When a key leaks, revoke it, then look in the event log for keys and agents it created before that. They stay valid
+  until you revoke them too.
 - Treat names, descriptions, metadata and agent reasons as untrusted text wherever you show them, above all when you
   pass them to another model.
 - Check webhook signatures and deduplicate by event ID, because a delivery can arrive twice.
