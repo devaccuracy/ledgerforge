@@ -10,9 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net/http"
-	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
@@ -27,9 +28,13 @@ const (
 	lease          = 60 * time.Second
 
 	perEndpoint = 4 // attempts in flight to one endpoint
-	defaultSize = 50
-	maxSize     = 200
-	pollEvery   = 200 * time.Millisecond
+	// workspaceShare is the part of the slots one workspace may hold, so that one with many
+	// slow endpoints always leaves room for others.
+	workspaceShare = 4
+	slowAfter      = 2 * time.Second
+	defaultSize    = 50
+	maxSize        = 200
+	pollEvery      = 200 * time.Millisecond
 )
 
 // SignatureHeader carries t=<unix>,v1=<hex HMAC-SHA256 of "<t>.<body>">, keyed with the whole
@@ -45,10 +50,10 @@ func sign(secret string, at time.Time, body []byte) string {
 }
 
 type claim struct {
-	id, endpoint, url, secret string
-	attempt                   int
-	lease                     time.Time // next_attempt_at as set by this claim; proves ownership
-	body                      message
+	id, workspace, endpoint, url, secret string
+	attempt                              int
+	lease                                time.Time // next_attempt_at as set by this claim; proves ownership
+	body                                 message
 }
 
 type message struct {
@@ -62,8 +67,9 @@ type message struct {
 
 // DeliverDue sends due deliveries of every workspace, at most limit at a time, and returns
 // how many attempts it made. While it waits for slow endpoints it keeps serving the others,
-// for up to maxAttemptTime, so the count can exceed limit. An endpoint that fails is left
-// alone for the rest of the call. Safe to run on many processes at once.
+// for up to maxAttemptTime, so the count can exceed limit. No workspace holds more than a
+// quarter of the slots, and an endpoint that fails or is slow is left alone for the rest of
+// the call. Safe to run on many processes at once.
 func (s *Service) DeliverDue(ctx context.Context, limit int) (int, error) {
 	if limit <= 0 {
 		limit = defaultSize
@@ -76,12 +82,12 @@ func (s *Service) DeliverDue(ctx context.Context, limit int) (int, error) {
 	}
 
 	type result struct {
-		endpoint string
-		ok       bool
-		err      error
+		claim
+		rest bool // leave the endpoint alone for now
+		err  error
 	}
 	results := make(chan result)
-	inFlight, failed := map[string]int{}, map[string]bool{}
+	endpoints, workspaces, resting := map[string]int{}, map[string]int{}, map[string]bool{}
 	running, total := 0, 0
 	var failure error
 	stopAt := time.Now().Add(maxAttemptTime)
@@ -90,25 +96,19 @@ func (s *Service) DeliverDue(ctx context.Context, limit int) (int, error) {
 	for {
 		claimed := 0
 		if running < limit && failure == nil && ctx.Err() == nil && time.Now().Before(stopAt) {
-			busy := []string{}
-			for id := range failed {
-				busy = append(busy, id)
-			}
-			for id, n := range inFlight {
-				if n > 0 && !failed[id] {
-					busy = append(busy, id)
-				}
-			}
+			busy := slices.AppendSeq(slices.Collect(maps.Keys(resting)), maps.Keys(endpoints))
 			var claims []claim
-			claims, failure = s.claim(ctx, limit-running, busy)
+			claims, failure = s.claim(ctx, limit-running, max(1, limit/workspaceShare), busy, workspaces)
 			claimed = len(claims)
 			for _, c := range claims {
-				inFlight[c.endpoint]++
+				endpoints[c.endpoint]++
+				workspaces[c.workspace]++
 				running++
 				total++
 				go func() {
+					start := time.Now()
 					ok, err := s.attempt(ctx, c)
-					results <- result{c.endpoint, ok, err}
+					results <- result{c, !ok || time.Since(start) > slowAfter, err}
 				}()
 			}
 		}
@@ -123,10 +123,15 @@ func (s *Service) DeliverDue(ctx context.Context, limit int) (int, error) {
 		}
 		select {
 		case r := <-results:
-			inFlight[r.endpoint]--
 			running--
-			if !r.ok {
-				failed[r.endpoint] = true
+			if endpoints[r.endpoint]--; endpoints[r.endpoint] == 0 {
+				delete(endpoints, r.endpoint)
+			}
+			if workspaces[r.workspace]--; workspaces[r.workspace] == 0 {
+				delete(workspaces, r.workspace)
+			}
+			if r.rest {
+				resting[r.endpoint] = true
 			}
 			if r.err != nil && failure == nil {
 				failure = r.err
@@ -136,40 +141,58 @@ func (s *Service) DeliverDue(ctx context.Context, limit int) (int, error) {
 	}
 }
 
-// claim leases up to n due deliveries, at most perEndpoint for each endpoint, skipping busy
-// ones. The lease is next_attempt_at itself: if this process dies, the delivery becomes due
-// again. The outer WHERE is evaluated again on the locked row, so a row that another worker
-// has just claimed no longer matches.
-func (s *Service) claim(ctx context.Context, n int, busy []string) ([]claim, error) {
+// claim leases up to n due deliveries, skipping busy endpoints: at most perEndpoint for each
+// endpoint, and at most share for each workspace including those in flight. Workspaces with
+// the fewest in flight go first. The lease is next_attempt_at itself: if this process dies,
+// the delivery becomes due again. The WHERE of mine is evaluated again on the locked row, so
+// a row that another worker has just claimed no longer matches.
+func (s *Service) claim(ctx context.Context, n, share int, busy []string, inFlight map[string]int) ([]claim, error) {
+	if busy == nil {
+		busy = []string{}
+	}
+	full, names, counts := []string{}, []string{}, []int{}
+	for ws, k := range inFlight {
+		names, counts = append(names, ws), append(counts, k)
+		if k >= share {
+			full = append(full, ws)
+		}
+	}
 	var out []claim
 	err := s.db.InSystem(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `
 			WITH due AS MATERIALIZED (
-				SELECT d.id, d.endpoint_id, d.next_attempt_at FROM lf.webhook_deliveries d
-				JOIN lf.webhook_endpoints w ON w.id = d.endpoint_id AND w.enabled
-				WHERE d.status = 'pending' AND d.next_attempt_at <= now() AND d.attempts < $4 AND d.endpoint_id <> ALL ($2)
+				SELECT d.id, d.workspace_id, d.endpoint_id, d.next_attempt_at FROM lf.webhook_deliveries d
+				JOIN lf.webhook_endpoints w ON w.id = d.endpoint_id AND w.workspace_id = d.workspace_id AND w.enabled
+				JOIN lf.events e ON e.id = d.event_id AND e.workspace_id = d.workspace_id
+				WHERE d.status = 'pending' AND d.next_attempt_at <= now() AND d.attempts < $4
+				  AND d.endpoint_id <> ALL ($2) AND d.workspace_id <> ALL ($6)
 				ORDER BY d.next_attempt_at LIMIT 1000),
+			by_endpoint AS (
+				SELECT *, row_number() OVER (PARTITION BY endpoint_id ORDER BY next_attempt_at, id) AS endpoint_turn FROM due),
 			fair AS MATERIALIZED (
-				SELECT id, row_number() OVER (PARTITION BY endpoint_id ORDER BY next_attempt_at, id) AS turn, next_attempt_at FROM due),
+				SELECT b.id, b.next_attempt_at, coalesce(f.count, 0)
+					+ row_number() OVER (PARTITION BY b.workspace_id ORDER BY b.endpoint_turn, b.next_attempt_at, b.id) AS turn
+				FROM by_endpoint b LEFT JOIN unnest($7::text[], $8::int[]) AS f(workspace_id, count) ON f.workspace_id = b.workspace_id
+				WHERE b.endpoint_turn <= $5),
 			mine AS MATERIALIZED (
 				SELECT d.id FROM lf.webhook_deliveries d
-				WHERE d.id IN (SELECT id FROM fair WHERE turn <= $5 ORDER BY turn, next_attempt_at LIMIT $1)
+				WHERE d.id IN (SELECT id FROM fair WHERE turn <= $9 ORDER BY turn, next_attempt_at LIMIT $1)
 				  AND d.status = 'pending' AND d.next_attempt_at <= now()
 				FOR UPDATE SKIP LOCKED)
 			UPDATE lf.webhook_deliveries d
 			SET attempts = d.attempts + 1, next_attempt_at = now() + $3::bigint * interval '1 microsecond', response_status = NULL, last_error = NULL
 			FROM mine, lf.webhook_endpoints w, lf.events e
-			WHERE d.id = mine.id AND w.id = d.endpoint_id AND e.id = d.event_id
-			RETURNING d.id, d.endpoint_id, w.url, w.secret, d.attempts, d.next_attempt_at,
+			WHERE d.id = mine.id AND w.id = d.endpoint_id AND w.workspace_id = d.workspace_id AND e.id = d.event_id AND e.workspace_id = d.workspace_id
+			RETURNING d.id, d.workspace_id, d.endpoint_id, w.url, w.secret, d.attempts, d.next_attempt_at,
 				e.id, e.type, e.subject_id, e.actor_id, e.occurred_at, e.payload::text`,
-			n, busy, lease.Microseconds(), maxAttempts, perEndpoint)
+			n, busy, lease.Microseconds(), maxAttempts, perEndpoint, full, names, counts, share)
 		if err != nil {
 			return err
 		}
 		out, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (claim, error) {
 			var c claim
 			var payload string
-			err := r.Scan(&c.id, &c.endpoint, &c.url, &c.secret, &c.attempt, &c.lease,
+			err := r.Scan(&c.id, &c.workspace, &c.endpoint, &c.url, &c.secret, &c.attempt, &c.lease,
 				&c.body.ID, &c.body.Type, &c.body.SubjectID, &c.body.ActorID, &c.body.OccurredAt, &payload)
 			c.body.OccurredAt, c.body.Data = c.body.OccurredAt.UTC(), json.RawMessage(payload)
 			return c, err
@@ -234,17 +257,7 @@ func (s *Service) send(ctx context.Context, c claim) (int, error) {
 	req.Header.Set(SignatureHeader, sign(c.secret, time.Now(), body))
 	res, err := s.client.Do(req)
 	if err != nil {
-		var wrapped *url.Error
-		if errors.As(err, &wrapped) {
-			if wrapped.Timeout() {
-				return 0, fmt.Errorf("the endpoint did not answer within %s", s.client.Timeout)
-			}
-			err = wrapped.Err
-		}
-		if errors.Is(err, errBlocked) {
-			err = errBlocked
-		}
-		return 0, err
+		return 0, classify(err)
 	}
 	defer res.Body.Close()
 	io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10)) //nolint:errcheck // lets the connection be reused

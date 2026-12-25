@@ -51,6 +51,7 @@ func New(db *store.DB, o Options) *Service {
 const (
 	maxURLLength  = 2048
 	maxEventTypes = 100
+	maxEndpoints  = 20 // enabled ones, per workspace
 )
 
 var eventType = regexp.MustCompile(`^[a-z]+\.[a-z_]+$`)
@@ -78,6 +79,22 @@ func (s *Service) validate(in domain.CreateWebhook) (*url.URL, error) {
 		}
 	}
 	return u, nil
+}
+
+// checkRoom refuses one more enabled endpoint above the limit. The lock makes simultaneous
+// requests count one after the other.
+func checkRoom(ctx context.Context, tx pgx.Tx, ws string) error {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('lf_webhooks:' || $1, 0))`, ws); err != nil {
+		return err
+	}
+	var n int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM lf.webhook_endpoints WHERE workspace_id = $1 AND enabled`, ws).Scan(&n); err != nil {
+		return err
+	}
+	if n >= maxEndpoints {
+		return domain.E(http.StatusConflict, domain.CodeConflict, "a workspace can have at most %d enabled webhook endpoints; disable one first", maxEndpoints).With("limit", maxEndpoints)
+	}
+	return nil
 }
 
 const endpointColumns = `id, url, event_types, enabled, created_at`
@@ -120,6 +137,9 @@ func (s *Service) CreateEndpoint(ctx context.Context, a domain.Actor, in domain.
 		EventTypes: types, Enabled: true, CreatedAt: store.Now(),
 	}
 	err := s.db.InWorkspace(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
+		if err := checkRoom(ctx, tx, a.WorkspaceID); err != nil {
+			return err
+		}
 		// Journaled first, so the new endpoint is not notified of its own creation.
 		if err := journal(ctx, tx, a, EventCreated, e); err != nil {
 			return err
@@ -161,6 +181,13 @@ func (s *Service) SetEndpointEnabled(ctx context.Context, a domain.Actor, id str
 		return e, err
 	}
 	err := s.db.InWorkspace(ctx, a.WorkspaceID, func(tx pgx.Tx) error {
+		var room error // matters only if this enables a disabled endpoint
+		if enabled {
+			room = checkRoom(ctx, tx, a.WorkspaceID)
+			if room != nil && !domain.IsCode(room, domain.CodeConflict) {
+				return room
+			}
+		}
 		rows, err := tx.Query(ctx, `SELECT `+endpointColumns+` FROM lf.webhook_endpoints WHERE workspace_id = $1 AND id = $2 FOR UPDATE`, a.WorkspaceID, id)
 		if err != nil {
 			return err
@@ -171,6 +198,9 @@ func (s *Service) SetEndpointEnabled(ctx context.Context, a domain.Actor, id str
 		}
 		if err != nil || e.Enabled == enabled {
 			return err
+		}
+		if room != nil {
+			return room
 		}
 		e.Enabled = enabled
 		if _, err := tx.Exec(ctx, `UPDATE lf.webhook_endpoints SET enabled = $3 WHERE workspace_id = $1 AND id = $2`, a.WorkspaceID, id, enabled); err != nil {

@@ -227,7 +227,7 @@ func TestCrashedWorker(t *testing.T) {
 	var hits atomic.Int32
 	e := f.endpoint(server(t, func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
 	f.event("transfer.posted")
-	claims, err := f.svc.claim(ctx, 10, []string{})
+	claims, err := f.svc.claim(ctx, 10, 10, nil, nil)
 	if err != nil || len(claims) != 1 {
 		t.Fatalf("%+v, %v", claims, err)
 	}
@@ -310,7 +310,7 @@ func TestPrivateAddressesAreRefused(t *testing.T) {
 			t.Fatalf("%s: %d attempts", name, n)
 		}
 		for _, e := range []domain.WebhookEndpoint{byIP, byName} {
-			if d := f.only(e); d.Status != "pending" || d.LastError != errBlocked.Error() {
+			if d := f.only(e); d.Status != "pending" || d.LastError != errNotPublic.Error() {
 				t.Errorf("%s: %s: %+v", name, e.URL, d)
 			}
 		}
@@ -491,4 +491,92 @@ type passthrough struct{}
 
 func (passthrough) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
+}
+
+func TestOneTenantCannotStarveAnother(t *testing.T) {
+	db := storetest.New(t)
+	bad, good := newFixture(t, db), newFixture(t, db)
+	release := make(chan struct{})
+	slow := server(t, func(http.ResponseWriter, *http.Request) { <-release })
+	for range maxEndpoints {
+		bad.endpoint(slow, "transfer.posted")
+	}
+	for range 10 {
+		bad.event("transfer.posted")
+	}
+	served := make(chan struct{})
+	good.endpoint(server(t, func(http.ResponseWriter, *http.Request) { close(served) }), "transfer.posted")
+	good.event("transfer.posted") // behind 200 older deliveries
+	done := make(chan error, 1)
+	go func() { _, err := good.svc.DeliverDue(ctx, 20); done <- err }()
+	select {
+	case <-served:
+	case <-time.After(5 * time.Second):
+		t.Error("the other workspace waited for slow endpoints")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEndpointLimit(t *testing.T) {
+	f := newFixture(t, storetest.New(t))
+	var wg sync.WaitGroup
+	var created atomic.Int32
+	var last atomic.Value
+	for range maxEndpoints + 5 {
+		wg.Go(func() {
+			e, err := f.svc.CreateEndpoint(ctx, f.actor, domain.CreateWebhook{URL: "https://example.com"})
+			if err == nil {
+				created.Add(1)
+				last.Store(e.ID)
+			} else if !domain.IsCode(err, domain.CodeConflict) {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if created.Load() != maxEndpoints {
+		t.Errorf("%d endpoints were created, want %d", created.Load(), maxEndpoints)
+	}
+	id := last.Load().(string)
+	if _, err := f.svc.SetEndpointEnabled(ctx, f.actor, id, false); err != nil {
+		t.Fatal(err)
+	}
+	f.endpoint("https://example.com")
+	if _, err := f.svc.SetEndpointEnabled(ctx, f.actor, id, true); !domain.IsCode(err, domain.CodeConflict) {
+		t.Errorf("enabling one more: %v", err)
+	}
+}
+
+func TestDeliveryNeverCrossesWorkspaces(t *testing.T) {
+	db := storetest.New(t)
+	a, b := newFixture(t, db), newFixture(t, db)
+	var got atomic.Int32
+	e := a.endpoint(server(t, func(http.ResponseWriter, *http.Request) { got.Add(1) }), "transfer.held")
+	ev := b.event("transfer.posted")
+	a.sql(`INSERT INTO lf.webhook_deliveries (id, workspace_id, endpoint_id, event_id) VALUES ('whd_x', $1, $2, $3)`, a.actor.WorkspaceID, e.ID, ev.ID)
+	if n := a.deliver(); n != 0 || got.Load() != 0 {
+		t.Error("workspace a received an event of workspace b")
+	}
+}
+
+func TestErrorsRevealNothingInternal(t *testing.T) {
+	db := storetest.New(t)
+	f := newFixture(t, db)
+	missing := f.endpoint("http://no-such-host.invalid/secret-token", "transfer.posted")
+	private := f.endpoint("http://localhost:1/", "transfer.posted")
+	f.svc = New(db, Options{})
+	f.event("transfer.posted")
+	f.deliver()
+	if a, b := f.only(missing).LastError, f.only(private).LastError; a != b || a != errNotPublic.Error() {
+		t.Errorf("unresolvable: %q, private: %q", a, b)
+	}
+	f.svc = New(db, Options{AllowPrivate: true})
+	f.sql(`UPDATE lf.webhook_deliveries SET next_attempt_at = now()`)
+	f.deliver()
+	if got := f.only(private).LastError; got != errConnect.Error() {
+		t.Errorf("refused connection: %q", got)
+	}
 }

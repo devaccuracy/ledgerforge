@@ -2,6 +2,7 @@ package webhook
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"net/http"
@@ -11,8 +12,13 @@ import (
 )
 
 var (
-	errBlocked  = errors.New("the destination address is not public")
-	errRedirect = errors.New("the endpoint answered with a redirect, which is not followed")
+	// Unresolvable and private hosts share one message: telling them apart, or passing on what
+	// the resolver said, would let a tenant map the internal network.
+	errNotPublic = errors.New("the host does not resolve to a public address")
+	errTimeout   = errors.New("the endpoint did not answer in time")
+	errTLS       = errors.New("the TLS connection could not be verified")
+	errConnect   = errors.New("the connection failed")
+	errRedirect  = errors.New("the endpoint answered with a redirect, which is not followed")
 )
 
 // Ranges that are not globally reachable, from the IANA special-purpose registries, and
@@ -49,9 +55,27 @@ func blocked(addr netip.Addr) bool {
 func refusePrivate(_ context.Context, _, address string, _ syscall.RawConn) error {
 	ap, err := netip.ParseAddrPort(address)
 	if err != nil || blocked(ap.Addr()) {
-		return errBlocked
+		return errNotPublic
 	}
 	return nil
+}
+
+// classify replaces a transport error, which can name internal hosts and addresses.
+func classify(err error) error {
+	var dns *net.DNSError
+	var timeout net.Error
+	var cert *tls.CertificateVerificationError
+	var record tls.RecordHeaderError
+	var alert tls.AlertError
+	switch {
+	case errors.Is(err, errNotPublic), errors.As(err, &dns):
+		return errNotPublic
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return errTimeout
+	case errors.As(err, &cert), errors.As(err, &record), errors.As(err, &alert):
+		return errTLS
+	}
+	return errConnect
 }
 
 // newClient never follows redirects. Unless private addresses are allowed, it also replaces
