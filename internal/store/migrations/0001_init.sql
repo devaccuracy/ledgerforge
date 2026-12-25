@@ -421,6 +421,9 @@ GRANT DELETE ON lf.policies TO lf_tenant;
 REVOKE INSERT ON lf.workspaces FROM lf_tenant;
 REVOKE UPDATE ON lf.entries, lf.captures, lf.checkpoints, lf.chain_heads FROM lf_tenant;
 REVOKE INSERT ON lf.checkpoints, lf.chain_heads FROM lf_tenant;
+-- Only the sealer, which does not run as lf_tenant, may set seq, prev_hash and hash.
+REVOKE INSERT, UPDATE ON lf.events FROM lf_tenant;
+GRANT INSERT (id, workspace_id, type, subject_type, subject_id, actor_id, payload, occurred_at) ON lf.events TO lf_tenant;
 
 DO $$
 DECLARE t text;
