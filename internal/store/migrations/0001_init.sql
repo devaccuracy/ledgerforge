@@ -140,6 +140,9 @@ CREATE TABLE lf.transfers (
     execute_at     timestamptz,
     expires_at     timestamptz,
     settled_at     timestamptz,
+    -- Worker bookkeeping after a malfunction, not part of the transfer's history.
+    failed_attempts int NOT NULL DEFAULT 0,
+    next_attempt_at timestamptz,
     metadata       jsonb NOT NULL DEFAULT '{}',
     created_at     timestamptz NOT NULL DEFAULT now(),
     updated_at     timestamptz NOT NULL DEFAULT now(),
@@ -152,8 +155,9 @@ CREATE TABLE lf.transfers (
 CREATE INDEX transfers_recent ON lf.transfers (workspace_id, id DESC);
 CREATE INDEX transfers_by_status ON lf.transfers (workspace_id, status, id DESC);
 CREATE INDEX transfers_by_initiator ON lf.transfers (workspace_id, initiated_by, id DESC);
-CREATE INDEX transfers_due ON lf.transfers (execute_at) WHERE status = 'scheduled';
-CREATE INDEX transfers_expiring ON lf.transfers (expires_at) WHERE status IN ('held','awaiting_approval');
+-- The worker reads the head of each workspace's queue, where a failed transfer moves back to its next attempt.
+CREATE INDEX transfers_due ON lf.transfers (workspace_id, (COALESCE(next_attempt_at, execute_at))) WHERE status = 'scheduled';
+CREATE INDEX transfers_expiring ON lf.transfers (workspace_id, (COALESCE(next_attempt_at, expires_at))) WHERE status IN ('held','awaiting_approval');
 
 -- A leg pairs one debit with one equal credit, so an unbalanced transfer cannot be expressed.
 CREATE TABLE lf.transfer_legs (
@@ -259,7 +263,7 @@ CREATE TABLE lf.approvals (
     CHECK (decided_by IS NULL OR decided_by <> requested_by)
 );
 CREATE INDEX approvals_inbox ON lf.approvals (workspace_id, status, id DESC);
-CREATE INDEX approvals_expiring ON lf.approvals (expires_at) WHERE status = 'pending';
+CREATE INDEX approvals_expiring ON lf.approvals (workspace_id, expires_at) WHERE status = 'pending';
 
 -- Append-only journal of every state change. payload is json, not jsonb, because the
 -- exact stored bytes are what the audit chain hashes. The sealer alone sets seq and hashes.

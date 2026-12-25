@@ -218,7 +218,8 @@ func (q *queue) insertTransfer(workspaceID string, d *draft) {
 
 // updateTransfer stores a transfer's new status and how much of each leg is captured or released.
 func (q *queue) updateTransfer(workspaceID string, t *domain.Transfer, legNos []int) {
-	q.add(`UPDATE lf.transfers SET status = $3, admission_id = NULLIF($4, ''), failure_code = NULLIF($5, ''), settled_at = $6, updated_at = $7
+	q.add(`UPDATE lf.transfers SET status = $3, admission_id = NULLIF($4, ''), failure_code = NULLIF($5, ''), settled_at = $6, updated_at = $7,
+			failed_attempts = 0, next_attempt_at = NULL
 		WHERE workspace_id = $1 AND id = $2`,
 		workspaceID, t.ID, t.Status, t.AdmissionID, t.FailureCode, t.SettledAt, t.UpdatedAt)
 	captured, released := make([]string, len(t.Legs)), make([]string, len(t.Legs))

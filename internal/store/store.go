@@ -31,7 +31,7 @@ func Open(ctx context.Context, url string, maxConns int32) (*DB, error) {
 		return nil, fmt.Errorf("invalid database URL")
 	}
 	if maxConns > 0 {
-		cfg.MaxConns = maxConns
+		cfg.MaxConns = max(2, maxConns) // the scheduler holds its lock on one while it works on another
 	}
 	cfg.ConnConfig.RuntimeParams["timezone"] = "UTC"
 	cfg.ConnConfig.RuntimeParams["application_name"] = "ledgerforge"

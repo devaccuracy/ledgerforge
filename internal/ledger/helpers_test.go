@@ -252,7 +252,8 @@ func (e *env) exec(sql string, args ...any) {
 // elapse lets an hour pass for every stored deadline, so tests do not depend on how fast they run.
 func (e *env) elapse() {
 	e.Helper()
-	e.exec(`UPDATE lf.transfers SET execute_at = execute_at - interval '1 hour', expires_at = expires_at - interval '1 hour'
+	e.exec(`UPDATE lf.transfers SET execute_at = execute_at - interval '1 hour', expires_at = expires_at - interval '1 hour',
+			next_attempt_at = next_attempt_at - interval '1 hour'
 		WHERE status IN ('scheduled', 'held', 'awaiting_approval')`)
 	e.exec(`UPDATE lf.approvals SET expires_at = expires_at - interval '1 hour' WHERE status = 'pending'`)
 }

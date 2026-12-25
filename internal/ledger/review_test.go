@@ -3,17 +3,24 @@ package ledger_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/devaccuracy/ledgerforge/v2/internal/audit"
 	"github.com/devaccuracy/ledgerforge/v2/internal/domain"
 	"github.com/devaccuracy/ledgerforge/v2/internal/ledger"
+	"github.com/devaccuracy/ledgerforge/v2/internal/store"
 	"github.com/devaccuracy/ledgerforge/v2/internal/store/storetest"
 )
 
@@ -149,36 +156,155 @@ func TestReleaseNeedsAuthority(t *testing.T) {
 		t.Errorf("recorded %d denials, want 3", n)
 	}
 	wantStatus(t, e.get(h.ID), domain.StatusHeld)
+
+	// Closed, waiting or open: a stranger learns nothing about the state.
+	_, err = e.svc.ReleaseTransfer(e.ctx, e.actor, h.ID)
+	must(t, err)
+	_, err = e.svc.CaptureTransfer(e.ctx, stranger, h.ID, domain.CaptureTransfer{})
+	if d := wantCode(t, err, domain.CodePolicyDenied); d.Details["status"] != nil {
+		t.Errorf("details %v", d.Details)
+	}
+	_, err = e.svc.CaptureTransfer(e.ctx, e.actor, h.ID, domain.CaptureTransfer{})
+	wantCode(t, err, domain.CodeInvalidState)
 }
+
+// findCounter counts the queries that look for due work.
+type findCounter struct{ n atomic.Int64 }
+
+func (c *findCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(q.SQL, "CROSS JOIN LATERAL") {
+		c.n.Add(1)
+	}
+	return ctx
+}
+
+func (*findCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 func TestRunDueMovesPastFailures(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	src, dst := e.funded(100), e.account("0")
+	const brokenWorkspaces, healthyWork = 12, 20
 	e.fake.broken = map[string]bool{}
-	for range 5 {
+	schedule := func(ws string, who domain.Actor, src, dst string, after time.Duration) domain.Transfer {
 		req := transfer(src, dst, 1)
-		req.ExecuteAt = in(30*time.Minute + 100*time.Millisecond)
-		e.fake.broken[e.create(req).ID] = true
+		req.ExecuteAt = in(after)
+		got, _, err := e.svc.CreateTransfer(e.ctx, who, req)
+		must(t, err)
+		return got
 	}
-	good := hold(src, dst, 50)
-	good.ExpiresAt = in(30*time.Minute + 150*time.Millisecond)
-	healthy := e.create(good)
+	var mixed []domain.Transfer // healthy transfers behind a broken one
+	for range brokenWorkspaces {
+		ws := storetest.Workspace(t, e.db)
+		who := storetest.Actor(t, e.db, ws, domain.PrincipalService, nil, domain.ScopeAll)
+		src, dst := storetest.Account(t, e.db, ws, "USD", ""), storetest.Account(t, e.db, ws, "USD", "0")
+		e.fake.broken[schedule(ws, who, src, dst, 10*time.Minute).ID] = true
+		mixed = append(mixed, schedule(ws, who, src, dst, 11*time.Minute))
+	}
+	src, dst := e.account(""), e.account("0")
+	for range healthyWork {
+		schedule(e.ws, e.actor, src, dst, 30*time.Minute)
+	}
 	e.elapse()
+
+	finds := &findCounter{}
+	config := e.db.Pool.Config()
+	config.ConnConfig.Tracer = finds
+	pool, err := pgxpool.NewWithConfig(e.ctx, config)
+	must(t, err)
+	defer pool.Close()
+	svc := ledger.New(&store.DB{Pool: pool}, e.fake)
 	var log bytes.Buffer
-	e.svc.Logger = slog.New(slog.NewTextHandler(&log, nil))
-	if n, err := e.svc.RunDue(e.ctx, 2); n != 1 || err != nil {
-		t.Errorf("RunDue: %d %v", n, err)
-	}
-	wantStatus(t, e.get(healthy.ID), domain.StatusExpired)
-	for id := range e.fake.broken {
-		if n := strings.Count(log.String(), id); n != 1 {
-			t.Errorf("transfer %s was logged %d times, want once", id, n)
+	svc.Logger = slog.New(slog.NewTextHandler(&log, nil))
+	run := func(want int) {
+		t.Helper()
+		if n, err := svc.RunDue(e.ctx, healthyWork); n != want || err != nil {
+			t.Fatalf("RunDue: %d %v, want %d", n, err, want)
 		}
-		wantStatus(t, e.get(id), domain.StatusScheduled)
+	}
+	run(healthyWork)
+	if n := finds.n.Load(); n > 4 {
+		t.Errorf("one run searched %d times", n)
+	}
+	if lines := strings.Count(log.String(), "\n"); lines != 1 || !strings.Contains(log.String(), fmt.Sprintf("failed=%d", brokenWorkspaces)) {
+		t.Errorf("want one summary line, got:\n%s", log.String())
+	}
+	// The broken transfers wait, so they no longer block the rest of their workspaces.
+	run(brokenWorkspaces)
+	for _, m := range mixed {
+		var status string
+		must(t, e.db.Pool.QueryRow(e.ctx, `SELECT status FROM lf.transfers WHERE id = $1`, m.ID).Scan(&status))
+		if status != "posted" {
+			t.Errorf("healthy transfer %s is %s", m.ID, status)
+		}
+	}
+	run(0)
+	if lines := strings.Count(log.String(), "\n"); lines != 1 {
+		t.Errorf("waiting transfers were tried again: %s", log.String())
+	}
+
+	// The delay is stored, and grows to ten minutes.
+	var delays []int
+	for range 11 {
+		var seconds int
+		must(t, e.db.Pool.QueryRow(e.ctx, `SELECT round(extract(epoch FROM min(next_attempt_at) - now())) FROM lf.transfers WHERE status = 'scheduled'`).Scan(&seconds))
+		delays = append(delays, seconds)
+		e.elapse()
+		run(0)
+	}
+	if delays[0] > 2 || delays[4] < 25 || delays[4] > 32 || delays[10] < 590 || delays[10] > 600 {
+		t.Errorf("delays: %v", delays)
+	}
+	// Undo elapse's change to a real fact, so that only the worker's own columns differ.
+	e.exec(`UPDATE lf.transfers t SET execute_at = (v.payload->>'execute_at')::timestamptz FROM lf.events v
+		WHERE v.subject_id = t.id AND v.type = 'transfer.scheduled' AND t.status = 'scheduled'`)
+	auditor := audit.New(e.db, nil)
+	_, err = auditor.Seal(e.ctx, 1000)
+	must(t, err)
+	var ws string
+	must(t, e.db.Pool.QueryRow(e.ctx, `SELECT workspace_id FROM lf.transfers WHERE next_attempt_at IS NOT NULL LIMIT 1`).Scan(&ws))
+	report, err := auditor.Verify(e.ctx, domain.Actor{WorkspaceID: ws, Operator: true}, nil)
+	must(t, err)
+	delayed := slices.Collect(maps.Keys(e.fake.broken))
+	for _, f := range report.Findings {
+		if slices.Contains(delayed, f.Subject) {
+			t.Errorf("the audit objects to a delayed transfer: %+v", f)
+		}
 	}
 	e.fake.broken = nil // once repaired, they execute
-	e.runDue(5)
+	e.elapse()
+	run(brokenWorkspaces)
+	var leftover int
+	must(t, e.db.Pool.QueryRow(e.ctx, `SELECT count(*) FROM lf.transfers WHERE next_attempt_at IS NOT NULL OR failed_attempts > 0`).Scan(&leftover))
+	if leftover != 0 {
+		t.Errorf("%d executed transfers still have a next attempt", leftover)
+	}
+}
+
+func TestOneWorkerRunsDue(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	req := transfer(e.funded(1), e.account("0"), 1)
+	req.ExecuteAt = in(30 * time.Minute)
+	e.create(req)
+	e.elapse()
+	other, err := pgx.ConnectConfig(e.ctx, e.db.Pool.Config().ConnConfig)
+	must(t, err)
+	tx, err := other.Begin(e.ctx)
+	must(t, err)
+	_, err = tx.Exec(e.ctx, `SELECT pg_advisory_xact_lock(hashtextextended('lf_due', 0))`)
+	must(t, err)
+	e.runDue(0)
+	// A killed worker's connection just breaks, without a goodbye.
+	must(t, other.PgConn().Conn().Close())
+	for range 200 {
+		n, err := e.svc.RunDue(e.ctx, 10)
+		must(t, err)
+		if n == 1 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Error("the lock outlived the worker that held it")
 }
 
 func TestRunDueSharesFairly(t *testing.T) {

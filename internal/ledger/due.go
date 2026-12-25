@@ -16,31 +16,46 @@ import (
 const (
 	systemActor     = "system"
 	defaultDueLimit = 100
+	// headOfQueue is how many transfers of each workspace the first page considers.
+	headOfQueue = 4
 )
 
-// findDue lists work in rounds: the oldest item of every workspace, then the second oldest, and
-// so on, so that a workspace with a large backlog cannot hold up the others. $3 are transfers
-// this run has already tried.
+// lockDue makes one worker at a time run due work. PostgreSQL drops the lock with the
+// transaction, so a killed worker frees it at once, and a host that vanished without closing
+// its connection does so after the idle timeout.
+const lockDue = `SELECT pg_try_advisory_xact_lock(hashtextextended('lf_due', 0)),
+	set_config('idle_in_transaction_session_timeout', '2min', true)`
+
+// findDue reads the first $2 due transfers of every workspace and returns the oldest of each,
+// then the second oldest of each, and so on, up to $3. So its cost does not depend on the
+// backlog, and a workspace with a long one cannot hold up the others. It leaves out the
+// workspaces in $4 and the transfers in $5.
 const findDue = `
 	SELECT workspace_id, id FROM (
-		SELECT workspace_id, id, min(due) AS due, row_number() OVER (PARTITION BY workspace_id ORDER BY min(due), id) AS round
-		FROM (
-			SELECT workspace_id, id, execute_at AS due FROM lf.transfers
-				WHERE status = 'scheduled' AND execute_at <= $1
+		SELECT w.id AS workspace_id, d.id, min(d.due) AS due, row_number() OVER (PARTITION BY w.id ORDER BY min(d.due), d.id) AS round
+		FROM lf.workspaces w CROSS JOIN LATERAL (
+			(SELECT t.id, COALESCE(t.next_attempt_at, t.execute_at) AS due FROM lf.transfers t
+				WHERE t.workspace_id = w.id AND t.status = 'scheduled'
+					AND COALESCE(t.next_attempt_at, t.execute_at) <= $1 AND t.id <> ALL($5)
+				ORDER BY COALESCE(t.next_attempt_at, t.execute_at) LIMIT $2)
 			UNION ALL
-			SELECT workspace_id, id, expires_at FROM lf.transfers
-				WHERE status IN ('held', 'awaiting_approval') AND expires_at <= $1
+			(SELECT t.id, COALESCE(t.next_attempt_at, t.expires_at) FROM lf.transfers t
+				WHERE t.workspace_id = w.id AND t.status IN ('held', 'awaiting_approval')
+					AND COALESCE(t.next_attempt_at, t.expires_at) <= $1 AND t.expires_at <= $1 AND t.id <> ALL($5)
+				ORDER BY COALESCE(t.next_attempt_at, t.expires_at) LIMIT $2)
 			UNION ALL
-			SELECT workspace_id, transfer_id, expires_at FROM lf.approvals
-				WHERE status = 'pending' AND expires_at <= $1
-		) due
-		WHERE id <> ALL($3)
-		GROUP BY workspace_id, id
-	) work ORDER BY round, due, id LIMIT $2`
+			(SELECT t.id, a.expires_at FROM lf.approvals a JOIN lf.transfers t ON t.id = a.transfer_id
+				WHERE a.workspace_id = w.id AND a.status = 'pending' AND a.expires_at <= $1
+					AND t.status = 'awaiting_approval' AND COALESCE(t.next_attempt_at, a.expires_at) <= $1 AND t.id <> ALL($5)
+				ORDER BY a.expires_at LIMIT $2)
+		) d
+		WHERE w.id <> ALL($4)
+		GROUP BY w.id, d.id
+	) work ORDER BY round, due, id LIMIT $3`
 
-// claimDue locks a transfer only if it is still due and no other worker has it.
+// claimDue locks a transfer only if it is still due and nobody else is changing it.
 const claimDue = `SELECT t.id FROM lf.transfers t LEFT JOIN lf.approvals a ON a.transfer_id = t.id
-	WHERE t.workspace_id = $1 AND t.id = $2 AND (
+	WHERE t.workspace_id = $1 AND t.id = $2 AND (t.next_attempt_at IS NULL OR t.next_attempt_at <= $3) AND (
 		(t.status = 'scheduled' AND t.execute_at <= $3)
 		OR (t.status IN ('held', 'awaiting_approval') AND t.expires_at <= $3)
 		OR (t.status = 'awaiting_approval' AND a.status = 'pending' AND a.expires_at <= $3))
@@ -48,51 +63,90 @@ const claimDue = `SELECT t.id FROM lf.transfers t LEFT JOIN lf.approvals a ON a.
 
 type dueTransfer struct{ workspaceID, transferID string }
 
-// RunDue handles each transfer in its own transaction. One that cannot be handled is logged and
-// passed over, and stays due for the next run; it does not fail the run or use up its limit.
+// RunDue handles each transfer in its own transaction, and returns 0 while another worker is
+// running it. A malfunction (not a refusal, which is a result) puts the transfer off with a
+// growing delay and leaves its workspace alone for the rest of the run, because the cause is
+// usually shared.
 func (s *Service) RunDue(ctx context.Context, limit int) (int, error) {
 	if limit <= 0 {
 		limit = defaultDueLimit
 	}
 	advanced := 0
-	tried := []string{}
-	for advanced < limit {
-		due, err := s.findDue(ctx, limit-advanced, tried)
+	err := s.db.InSystem(ctx, func(tx pgx.Tx) error {
+		var locked bool
+		if err := tx.QueryRow(ctx, lockDue).Scan(&locked, nil); err != nil || !locked {
+			return err
+		}
+		return s.runDue(ctx, tx, limit, &advanced)
+	})
+	return advanced, err
+}
+
+func (s *Service) runDue(ctx context.Context, tx pgx.Tx, limit int, advanced *int) error {
+	broken, passed := []string{}, []string{}
+	var example dueTransfer
+	var cause error
+	defer func() {
+		if len(broken) > 0 {
+			s.Logger.ErrorContext(ctx, "due transfers failed and will be retried", "failed", len(broken),
+				"example_transfer_id", example.transferID, "example_workspace_id", example.workspaceID, "example_error", cause.Error())
+		}
+	}()
+	for head := headOfQueue; ; head = min(2*head, limit) {
+		due, err := findDueTransfers(ctx, tx, head, limit, broken, passed)
 		if err != nil {
-			return advanced, fmt.Errorf("find due transfers: %w", err)
+			return fmt.Errorf("find due transfers: %w", err)
 		}
 		if len(due) == 0 {
-			break
+			return nil
 		}
-		for _, w := range due {
-			tried = append(tried, w.transferID)
-			done, err := s.runOne(ctx, w.workspaceID, w.transferID)
-			if ctx.Err() != nil {
-				return advanced, ctx.Err()
+		for _, d := range due {
+			if slices.Contains(broken, d.workspaceID) {
+				continue
 			}
-			if err != nil {
-				s.Logger.ErrorContext(ctx, "due transfer failed", "transfer_id", w.transferID, "workspace_id", w.workspaceID, "error", err.Error())
-			} else if done {
-				advanced++
+			done, err := s.runOne(ctx, d.workspaceID, d.transferID)
+			switch {
+			case ctx.Err() != nil:
+				return ctx.Err()
+			case err != nil:
+				if len(broken) == 0 {
+					example, cause = d, err
+				}
+				broken = append(broken, d.workspaceID)
+				if err := s.putOff(ctx, d); err != nil {
+					return fmt.Errorf("put off transfer %s: %w", d.transferID, err)
+				}
+			case done:
+				if *advanced++; *advanced >= limit {
+					return nil
+				}
+			default: // someone else is changing it; the next run will see the result
+				passed = append(passed, d.transferID)
 			}
 		}
 	}
-	return advanced, nil
 }
 
-func (s *Service) findDue(ctx context.Context, limit int, tried []string) (due []dueTransfer, err error) {
-	err = s.db.InSystem(ctx, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, findDue, store.Now(), limit, tried)
-		if err != nil {
-			return err
-		}
-		due, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (w dueTransfer, err error) {
-			err = row.Scan(&w.workspaceID, &w.transferID)
-			return w, err
-		})
+func findDueTransfers(ctx context.Context, tx pgx.Tx, head, limit int, broken, passed []string) ([]dueTransfer, error) {
+	rows, err := tx.Query(ctx, findDue, store.Now(), head, limit, broken, passed)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (d dueTransfer, err error) {
+		err = row.Scan(&d.workspaceID, &d.transferID)
+		return d, err
+	})
+}
+
+// putOff delays the next attempt by 2, 4, 8 seconds and so on, up to 10 minutes.
+func (s *Service) putOff(ctx context.Context, d dueTransfer) error {
+	return s.write(ctx, d.workspaceID, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE lf.transfers SET failed_attempts = failed_attempts + 1,
+				next_attempt_at = $3::timestamptz + LEAST(600, 2 ^ LEAST(failed_attempts + 1, 10)) * interval '1 second'
+			WHERE workspace_id = $1 AND id = $2 AND status IN ('scheduled', 'held', 'awaiting_approval')`,
+			d.workspaceID, d.transferID, store.Now())
 		return err
 	})
-	return due, err
 }
 
 func (s *Service) runOne(ctx context.Context, workspaceID, id string) (done bool, err error) {
