@@ -375,11 +375,14 @@ type Checkpoint struct {
 
 // Receipt proves offline that an event is covered by a checkpoint.
 type Receipt struct {
-	Version    string      `json:"version"` // ledgerforge.receipt.v1
-	Workspace  string      `json:"workspace_id"`
-	Event      Event       `json:"event"`
-	Proof      []ProofStep `json:"proof"`
-	Checkpoint Checkpoint  `json:"checkpoint"`
+	Version   string `json:"version"` // ledgerforge.receipt.v1
+	Workspace string `json:"workspace_id"`
+	Event     Event  `json:"event"`
+	// EventPayload holds the exact payload bytes that were hashed, as a JSON string. JSON tools
+	// may re-indent or re-escape event.payload; the contents of a string survive all of them.
+	EventPayload string      `json:"event_payload"`
+	Proof        []ProofStep `json:"proof"`
+	Checkpoint   Checkpoint  `json:"checkpoint"`
 }
 
 type ProofStep struct {
