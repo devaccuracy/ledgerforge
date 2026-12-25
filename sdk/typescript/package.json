@@ -1,0 +1,15 @@
+{
+  "name": "@ledgerforge/sdk",
+  "version": "2.0.0",
+  "description": "Client for the LedgerForge v2 API",
+  "license": "SEE LICENSE IN ../../LICENSE",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "files": ["dist", "README.md"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.json && node --test test/*.test.mjs"
+  },
+  "devDependencies": { "typescript": "^5.9.0" }
+}
